@@ -7,6 +7,7 @@
 
 pub mod extractor;
 pub mod languages;
+pub mod markers;
 
 use std::fs;
 use std::path::Path;
@@ -14,8 +15,12 @@ use std::path::Path;
 use crate::error::{Result, TuduError, check_scan_path};
 use crate::parser::TodoItem;
 
-pub use extractor::find_todos;
-pub use languages::{Language, language_for_path};
+pub use extractor::{CommentLine, CommentSpan, extract_comment_spans};
+pub use languages::{
+    BlockComment, CommentSyntax, LANGUAGES, Language, StringLiteral, is_supported_path,
+    language_for_path, languages_for_path,
+};
+pub use markers::{MarkerMatch, find_markers, find_todos, find_todos_with};
 
 /// Scans a file or directory and returns its TODOs, sorted by file and line.
 pub fn scan_path(path: &Path) -> Result<Vec<TodoItem>> {

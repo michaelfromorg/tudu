@@ -3,6 +3,26 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// The marker word that introduced a TODO comment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TodoMarker {
+    /// A `TODO` marker.
+    #[default]
+    Todo,
+    /// A `FIXME` marker, treated exactly like `TODO`.
+    Fixme,
+}
+
+impl TodoMarker {
+    /// The lower-case name of the marker, as used in machine-readable output.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::Fixme => "fixme",
+        }
+    }
+}
+
 /// How a TODO comment refers (or fails to refer) to a tracker issue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TodoReference {
@@ -35,8 +55,22 @@ pub struct TodoItem {
     pub file_path: PathBuf,
     /// 1-based line number of the TODO.
     pub line_number: usize,
-    /// The original line, trimmed of surrounding whitespace.
+    /// The comment slice the TODO was parsed from: its comment delimiter, when
+    /// the marker sits on the line that opens the comment, followed by the
+    /// comment text from the marker onwards. Code before an inline comment and
+    /// the text of neighbouring markers are never part of it.
     pub line_content: String,
+    /// Which marker word introduced the TODO.
+    pub marker: TodoMarker,
+    /// The comment text from the marker onwards, without comment delimiters.
+    pub comment_text: String,
+    /// Leading whitespace of the source line the marker sits on.
+    pub indentation: String,
+    /// First line of the comment the TODO belongs to.
+    pub comment_start_line: usize,
+    /// Last line of the comment the TODO belongs to; larger than
+    /// [`Self::comment_start_line`] for multi-line block comments.
+    pub comment_end_line: usize,
     /// The parsed reference, when the line looks like a TODO.
     pub reference: Option<TodoReference>,
     /// Parsed attributes, when the TODO declares any.
@@ -55,5 +89,10 @@ impl TodoItem {
             Some(TodoReference::Tracked(id)) => Some(id.as_str()),
             _ => None,
         }
+    }
+
+    /// Whether the TODO sits inside a comment that spans several lines.
+    pub fn spans_multiple_lines(&self) -> bool {
+        self.comment_end_line > self.comment_start_line
     }
 }

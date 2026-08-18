@@ -2,7 +2,8 @@
 //!
 //! The library is organized around the scan pipeline:
 //!
-//! 1. [`scanner`] walks files and extracts candidate comment lines.
+//! 1. [`scanner`] walks files, extracts comment spans, and locates the
+//!    TODO/FIXME markers inside them.
 //! 2. [`parser`] turns those lines into [`parser::TodoItem`]s.
 //! 3. [`providers`] talk to issue trackers.
 //! 4. [`output`] renders results as human-readable text or JSON.
@@ -21,4 +22,4 @@ pub mod scanner;
 pub use cli::Args;
 pub use config::Config;
 pub use error::{Result, TuduError};
-pub use parser::{TodoAttributeValue, TodoItem, TodoReference};
+pub use parser::{TodoAttributeValue, TodoItem, TodoMarker, TodoReference};

@@ -23,6 +23,7 @@ const FILE_SEPARATOR: &str = "==========================";
 struct TodoRecord {
     file: String,
     line: usize,
+    marker: &'static str,
     content: String,
     reference: Value,
     attributes: BTreeMap<String, Value>,
@@ -147,6 +148,7 @@ fn to_record(todo: &TodoItem) -> TodoRecord {
     TodoRecord {
         file: todo.file_path.display().to_string(),
         line: todo.line_number,
+        marker: todo.marker.as_str(),
         content: todo.line_content.clone(),
         reference,
         attributes,
@@ -213,6 +215,18 @@ mod tests {
     }
 
     #[test]
+    fn json_records_the_marker_word() {
+        let todos = vec![
+            parse_todo(Path::new("src/lib.rs"), 1, "// TODO: plain"),
+            parse_todo(Path::new("src/lib.rs"), 2, "// FIXME: broken"),
+        ];
+        let parsed: Value =
+            serde_json::from_str(&render_json(&todos).expect("json renders")).expect("valid JSON");
+        assert_eq!(parsed[0]["marker"], "todo");
+        assert_eq!(parsed[1]["marker"], "fixme");
+    }
+
+    #[test]
     fn json_output_for_an_empty_scan_is_an_empty_array() {
         let json = render_json(&[]).expect("json renders");
         assert_eq!(json.trim(), "[]");
@@ -220,15 +234,11 @@ mod tests {
 
     #[test]
     fn json_renders_new_references_with_their_title() {
-        let todo = TodoItem {
-            file_path: PathBuf::from("src/lib.rs"),
-            line_number: 1,
-            line_content: "// TODO(new=\"Ship it\"): soon".to_string(),
-            reference: Some(TodoReference::New {
-                title: Some("Ship it".to_string()),
-            }),
-            attributes: Some(HashMap::new()),
-        };
+        let mut todo = parse_todo(Path::new("src/lib.rs"), 1, "// TODO(new=\"Ship it\"): soon");
+        todo.reference = Some(TodoReference::New {
+            title: Some("Ship it".to_string()),
+        });
+        todo.attributes = Some(HashMap::new());
         let json = render_json(std::slice::from_ref(&todo)).expect("json renders");
         let parsed: Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed[0]["reference"]["kind"], "new");

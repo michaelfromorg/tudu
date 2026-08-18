@@ -2,9 +2,9 @@
 source: tests/cli.rs
 expression: "String::from_utf8_lossy(&output.stdout)"
 ---
-Scanned and found 36 TODOs
+Scanned and found 37 TODOs
 
-Found 36 TODOs:
+Found 37 TODOs:
 📁 tests/fixtures/repo/app.py:
   Line 1: # TODO(TASK-222): Python/shell style comment
     Tracking issue TASK-222
@@ -13,7 +13,7 @@ Found 36 TODOs:
 ==========================
 
 📁 tests/fixtures/repo/index.html:
-  Line 1: <!-- TODO(TASK-333): HTML style comment -->
+  Line 1: <!-- TODO(TASK-333): HTML style comment
     Tracking issue TASK-333
     No attributes
 
@@ -29,7 +29,7 @@ Found 36 TODOs:
   Line 6: // FIXME: memory leak when processing large files
     Not synced
     No attributes
-  Line 7: /* TODO: refactor this entire module */
+  Line 7: /* TODO: refactor this entire module
     Not synced
     No attributes
   Line 10: // TODO(TASK-123): implement caching layer
@@ -79,7 +79,10 @@ Found 36 TODOs:
   Line 29: // FIXME BUG-890: another legacy format
     Not synced
     No attributes
-  Line 44: /* TODO(BUG-888, labels=critical): another block style */
+  Line 40: TODO(TASK-777): multi-line block comment
+    Tracking issue TASK-777
+    No attributes
+  Line 44: /* TODO(BUG-888, labels=critical): another block style
     Tracking issue BUG-888
     - labels: critical
   Line 47: // TODO(TASK-111): C++ style comment
@@ -101,7 +104,7 @@ Found 36 TODOs:
   Line 56: // TODO(TASK-501): inject dependencies instead of direct instantiation
     Tracking issue TASK-501
     No attributes
-  Line 58: this.cache = null; // TODO: add Redis cache here
+  Line 58: // TODO: add Redis cache here
     Not synced
     No attributes
   Line 62: // FIXME(BUG-601): add input validation
@@ -117,7 +120,7 @@ Found 36 TODOs:
     Tracking issue TASK-801
     - assignee: alice
     - due: 2025-10-15
-  Line 74: /* TODO(BUG-901): transaction rollback not working */
+  Line 74: /* TODO(BUG-901): transaction rollback not working
     Tracking issue BUG-901
     No attributes
 
@@ -127,13 +130,13 @@ Found 36 TODOs:
   Line 3: // TODO: implement this
     Not synced
     No attributes
-  Line 4: /* FIXME: memory leak here */
+  Line 4: /* FIXME: memory leak here
     Not synced
     No attributes
   Line 8: // TODO: add error handling
     Not synced
     No attributes
-  Line 9: /* TODO: optimize performance */
+  Line 9: /* TODO: optimize performance
     Not synced
     No attributes
   Line 10: // TODO(TASK-1): my first task!
@@ -142,4 +145,4 @@ Found 36 TODOs:
 
 ==========================
 
-Total: 36 TODOs across 4 file(s)
+Total: 37 TODOs across 4 file(s)
