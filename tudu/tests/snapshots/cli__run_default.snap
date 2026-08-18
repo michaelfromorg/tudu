@@ -6,59 +6,60 @@ Scanned and found 37 TODOs
 
 Found 37 TODOs:
 📁 tests/fixtures/repo/app.py:
-  Line 1
+  Line 1 [tracked: TASK-222]
 
 ==========================
 
 📁 tests/fixtures/repo/index.html:
-  Line 1
+  Line 1 [tracked: TASK-333]
 
 ==========================
 
 📁 tests/fixtures/repo/main.js:
-  Line 4
-  Line 5
-  Line 6
-  Line 7
-  Line 10
-  Line 11
-  Line 12
-  Line 13
-  Line 16
-  Line 17
-  Line 18
-  Line 19
-  Line 22
-  Line 23
-  Line 24
-  Line 25
-  Line 28
-  Line 29
-  Line 40
-  Line 44
-  Line 47
-  Line 50
-  Line 51
-  Line 56
-  Line 58
-  Line 62
-  Line 64
-  Line 67
-  Line 72
-  Line 74
+  Line 4 [untracked]
+  Line 5 [untracked]
+  Line 6 [untracked]
+  Line 7 [untracked]
+  Line 10 [tracked: TASK-123]
+  Line 11 [tracked: BUG-456]
+  Line 12 [tracked: FEATURE-789]
+  Line 13 [tracked: ISSUE-321]
+  Line 16 [tracked: TASK-100]
+  Line 17 [tracked: BUG-200]
+  Line 18 [tracked: TASK-300]
+  Line 19 [tracked: FEAT-400]
+  Line 22 [untracked]
+  Line 23 [untracked]
+  Line 24 [tracked: TASK-123]
+  Line 25 [tracked: BUG-999]
+  Line 28 [tracked: TASK-567]
+  Line 29 [tracked: BUG-890]
+  Line 40 [tracked: TASK-777]
+  Line 44 [tracked: BUG-888]
+  Line 47 [tracked: TASK-111]
+  Line 50 [tracked: TASK-1000]
+  Line 51 [tracked: TASK-2000]
+  Line 56 [tracked: TASK-501]
+  Line 58 [untracked]
+  Line 62 [tracked: BUG-601]
+  Line 64 [tracked: TASK-701]
+  Line 67 [untracked]
+  Line 72 [tracked: TASK-801]
+  Line 74 [tracked: BUG-901]
 
 ==========================
 
 📁 tests/fixtures/repo/test.rs:
-  Line 3
-  Line 4
-  Line 8
-  Line 9
-  Line 10
+  Line 3 [untracked]
+  Line 4 [untracked]
+  Line 8 [untracked]
+  Line 9 [untracked]
+  Line 10 [tracked: TASK-1]
 
 ==========================
 
 Total: 37 TODOs across 4 file(s)
+Tracked: 25, Untracked: 12
 
 ERROR: Malformed TODO
 tests/fixtures/repo/main.js:22: // TODO(): empty parentheses should be untracked: missing ref; expected TODO(<ref>):

@@ -100,7 +100,7 @@ pub fn relative_paths(root: &Path, paths: &[PathBuf]) -> Vec<String> {
     relative
 }
 
-/// Parses `tudu --format json` output.
+/// Parses `tudu scan --format json` output.
 pub fn json_records(stdout: &str) -> Vec<Value> {
     serde_json::from_str::<Value>(stdout)
         .expect("stdout is valid JSON")
@@ -109,12 +109,18 @@ pub fn json_records(stdout: &str) -> Vec<Value> {
         .clone()
 }
 
-/// The `file` field of every JSON record, reduced to its file name.
+/// The `filename` field of every JSON record, reduced to its file name.
 pub fn json_file_names(stdout: &str) -> Vec<String> {
     json_records(stdout)
         .iter()
         .map(|record| {
-            Path::new(record["file"].as_str().expect("file is a string"))
+            // Regular TODO records use "filename", validation/malformed records
+            // also use "filename".
+            let file = record["filename"]
+                .as_str()
+                .or_else(|| record["file"].as_str())
+                .expect("filename is a string");
+            Path::new(file)
                 .file_name()
                 .expect("records have a file name")
                 .to_string_lossy()

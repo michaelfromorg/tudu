@@ -19,7 +19,8 @@ pub mod parser;
 pub mod providers;
 pub mod scanner;
 
-pub use cli::Args;
+pub use cli::{Args, Command, ScanArgs};
 pub use config::Config;
 pub use error::{Result, TuduError};
 pub use parser::{TodoAttributeValue, TodoItem, TodoMarker, TodoReference};
+pub use providers::IssueStatus;

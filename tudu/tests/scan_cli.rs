@@ -3,9 +3,6 @@
 //! They run the real binary against throwaway trees, so they cover what a user
 //! sees: which files a scan reports, how `.tudu.yaml` changes that, and which
 //! exit code a broken configuration produces.
-//!
-//! The command is still `tudu <PATH>`; `m1-scan-command` turns it into
-//! `tudu scan <PATH>` and only the invocation below has to change.
 
 mod support;
 
@@ -16,7 +13,9 @@ use support::{TempTree, json_file_names, json_records};
 const NO_PROVIDERS: &str = "mode: validate\noutput:\n  format: standard\n";
 
 fn tudu() -> Command {
-    Command::cargo_bin("tudu").expect("the binary is built")
+    let mut cmd = Command::cargo_bin("tudu").expect("the binary is built");
+    cmd.arg("scan");
+    cmd
 }
 
 struct Run {
@@ -67,7 +66,13 @@ fn a_scan_reports_non_ignored_files_and_honours_gitignore() {
     let records = json_records(&run.stdout);
     let nested = records
         .iter()
-        .find(|record| record["file"].as_str().unwrap().ends_with("mod.rs"))
+        .find(|record| {
+            record["filename"]
+                .as_str()
+                .or_else(|| record["file"].as_str())
+                .unwrap_or("")
+                .ends_with("mod.rs")
+        })
         .expect("the nested file is reported");
     assert_eq!(nested["line"], 2);
     assert_eq!(nested["reference"]["id"], "TASK-2");

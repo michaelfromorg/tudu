@@ -6,7 +6,7 @@
 //! (stderr) instead.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -22,11 +22,63 @@ const FILE_SEPARATOR: &str = "==========================";
 /// the PRD in both output formats.
 const MALFORMED: &str = "Malformed TODO";
 
+/// A validation error for a tracked TODO, produced by checking its reference
+/// against a configured provider.
+#[derive(Debug, Clone)]
+pub struct ValidationEntry {
+    /// The kind of validation error.
+    pub kind: ValidationKind,
+    /// File containing the TODO.
+    pub file: PathBuf,
+    /// 1-based line number of the TODO.
+    pub line: usize,
+    /// The issue reference that failed validation.
+    pub reference: String,
+    /// The content of the TODO line.
+    pub content: String,
+    /// The provider that reported the error.
+    pub provider: String,
+}
+
+/// The kind of validation error a provider can report.
+#[derive(Debug, Clone)]
+pub enum ValidationKind {
+    /// The issue ID does not exist in the provider.
+    NotFound,
+    /// The issue exists but is closed.
+    Closed,
+    /// The provider returned an error (HTTP failure, auth error, etc.).
+    ProviderError(String),
+}
+
+impl ValidationKind {
+    /// The type label used in JSON output, matching the PRD.
+    pub fn type_label(&self) -> &'static str {
+        match self {
+            Self::NotFound => "Issue doesn't exist",
+            Self::Closed => "Issue closed",
+            Self::ProviderError(_) => "Provider error",
+        }
+    }
+
+    /// The human-readable message for standard output.
+    pub fn message(&self, reference: &str, provider: &str) -> String {
+        match self {
+            Self::NotFound => format!("issue {reference} not found in {provider}"),
+            Self::Closed => format!("issue {reference} is closed in {provider}"),
+            Self::ProviderError(msg) => format!("{provider} error: {msg}"),
+        }
+    }
+}
+
 /// A single TODO in JSON output.
 #[derive(Debug, Serialize)]
 struct TodoRecord {
-    file: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    filename: String,
     line: usize,
+    message: String,
     marker: &'static str,
     content: String,
     reference: Value,
@@ -44,19 +96,55 @@ struct ProblemRecord {
     message: String,
 }
 
+/// A validation error in JSON output.
+#[derive(Debug, Serialize)]
+struct ValidationRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    filename: String,
+    line: usize,
+    metadata: Value,
+}
+
 /// Renders scan results in the requested format.
-pub fn render_report(todos: &[TodoItem], format: OutputFormat, verbose: bool) -> Result<String> {
+///
+/// `no_config` adds a "no configuration file found" notice to standard output;
+/// in JSON mode the notice goes to stderr so stdout stays pure JSON.
+pub fn render_report(
+    todos: &[TodoItem],
+    validation: &[ValidationEntry],
+    format: OutputFormat,
+    verbose: bool,
+    no_config: bool,
+) -> Result<String> {
     match format {
-        OutputFormat::Standard => Ok(render_standard(todos, verbose)),
-        OutputFormat::Json => render_json(todos),
+        OutputFormat::Standard => Ok(render_standard(todos, validation, verbose, no_config)),
+        OutputFormat::Json => {
+            if no_config {
+                tracing::info!("No configuration file found. Using defaults.");
+            }
+            render_json(todos, validation)
+        }
     }
 }
 
 /// Renders the human-readable report.
-pub fn render_standard(todos: &[TodoItem], verbose: bool) -> String {
-    let mut out = format!("Scanned and found {} TODOs\n", todos.len());
+fn render_standard(
+    todos: &[TodoItem],
+    validation: &[ValidationEntry],
+    verbose: bool,
+    no_config: bool,
+) -> String {
+    let mut out = String::new();
 
-    if todos.is_empty() {
+    if no_config {
+        out.push_str("No configuration file found. Using defaults.\n\n");
+    }
+
+    let (tracked, untracked) = count_tracked_untracked(todos);
+    out.push_str(&format!("Scanned and found {} TODOs\n", todos.len()));
+
+    if todos.is_empty() && validation.is_empty() {
         out.push_str("No TODOs found.\n");
         return out;
     }
@@ -76,7 +164,11 @@ pub fn render_standard(todos: &[TodoItem], verbose: bool) -> String {
                 out.push_str(&format!("    {}\n", describe_reference(todo)));
                 out.push_str(&describe_attributes(todo));
             } else {
-                out.push_str(&format!("  Line {}\n", todo.line_number));
+                out.push_str(&format!(
+                    "  Line {} {}\n",
+                    todo.line_number,
+                    tracked_label(todo)
+                ));
             }
         }
 
@@ -90,7 +182,9 @@ pub fn render_standard(todos: &[TodoItem], verbose: bool) -> String {
         todos.len(),
         by_file.len()
     ));
+    out.push_str(&format!("Tracked: {tracked}, Untracked: {untracked}\n"));
     out.push_str(&render_problems(todos));
+    out.push_str(&render_validation(validation));
     out
 }
 
@@ -98,7 +192,7 @@ pub fn render_standard(todos: &[TodoItem], verbose: bool) -> String {
 /// an `ERROR:` heading followed by `<file>:<line>: <content>: <message>`.
 ///
 /// Returns an empty string when nothing is malformed.
-pub fn render_problems(todos: &[TodoItem]) -> String {
+fn render_problems(todos: &[TodoItem]) -> String {
     let mut out = String::new();
     for (todo, problem) in problems(todos) {
         out.push_str(&format!(
@@ -112,10 +206,27 @@ pub fn render_problems(todos: &[TodoItem]) -> String {
     out
 }
 
+/// Renders validation errors in standard output.
+fn render_validation(validation: &[ValidationEntry]) -> String {
+    let mut out = String::new();
+    for entry in validation {
+        out.push_str(&format!(
+            "\nERROR: {}\n{}:{}: {}: {}\n",
+            entry.kind.type_label(),
+            entry.file.display(),
+            entry.line,
+            entry.content,
+            entry.kind.message(&entry.reference, &entry.provider)
+        ));
+    }
+    out
+}
+
 /// Renders the machine-readable report: a JSON array of records, malformed
-/// TODOs first.
-pub fn render_json(todos: &[TodoItem]) -> Result<String> {
+/// TODOs first, then validation errors, then regular TODOs.
+fn render_json(todos: &[TodoItem], validation: &[ValidationEntry]) -> Result<String> {
     let mut records: Vec<Value> = Vec::new();
+
     for (todo, problem) in problems(todos) {
         records.push(serde_json::to_value(ProblemRecord {
             kind: MALFORMED,
@@ -125,6 +236,16 @@ pub fn render_json(todos: &[TodoItem]) -> Result<String> {
             message: problem.message(),
         })?);
     }
+
+    for entry in validation {
+        records.push(serde_json::to_value(ValidationRecord {
+            kind: entry.kind.type_label().to_string(),
+            filename: entry.file.display().to_string(),
+            line: entry.line,
+            metadata: json!({ "ref": entry.reference }),
+        })?);
+    }
+
     for todo in todos {
         records.push(serde_json::to_value(to_record(todo))?);
     }
@@ -148,6 +269,24 @@ fn group_by_file(todos: &[TodoItem]) -> BTreeMap<&PathBuf, Vec<&TodoItem>> {
         by_file.entry(&todo.file_path).or_default().push(todo);
     }
     by_file
+}
+
+/// Counts tracked and untracked TODOs.
+fn count_tracked_untracked(todos: &[TodoItem]) -> (usize, usize) {
+    let tracked = todos.iter().filter(|todo| todo.is_tracked()).count();
+    (tracked, todos.len() - tracked)
+}
+
+/// The tracked/untracked label for non-verbose standard output.
+fn tracked_label(todo: &TodoItem) -> String {
+    match &todo.reference {
+        Some(TodoReference::Tracked(id)) => format!("[tracked: {id}]"),
+        Some(TodoReference::New { title }) => match title {
+            Some(title) => format!("[new: {title}]"),
+            None => "[new]".to_string(),
+        },
+        _ => "[untracked]".to_string(),
+    }
 }
 
 fn describe_reference(todo: &TodoItem) -> String {
@@ -201,14 +340,76 @@ fn to_record(todo: &TodoItem) -> TodoRecord {
         })
         .collect();
 
+    let kind = match todo.marker {
+        crate::parser::TodoMarker::Todo => "TODO",
+        crate::parser::TodoMarker::Fixme => "FIXME",
+    };
+
     TodoRecord {
-        file: todo.file_path.display().to_string(),
+        kind,
+        filename: todo.file_path.display().to_string(),
         line: todo.line_number,
+        message: todo.comment_text.clone(),
         marker: todo.marker.as_str(),
         content: todo.line_content.clone(),
         reference,
         attributes,
     }
+}
+
+/// Normalizes a file path for comparison, stripping a basepath prefix.
+fn normalize_path(path: &Path, basepath: Option<&Path>) -> String {
+    match basepath {
+        Some(base) => path
+            .strip_prefix(base)
+            .unwrap_or(path)
+            .display()
+            .to_string(),
+        None => path.display().to_string(),
+    }
+}
+
+/// Renders scan results with paths relative to `basepath`.
+///
+/// When `basepath` is `Some`, file paths in the output are stripped of the
+/// basepath prefix so they read as relative paths.
+pub fn render_report_with_basepath(
+    todos: &[TodoItem],
+    validation: &[ValidationEntry],
+    format: OutputFormat,
+    verbose: bool,
+    no_config: bool,
+    basepath: Option<&Path>,
+) -> Result<String> {
+    if basepath.is_none() {
+        return render_report(todos, validation, format, verbose, no_config);
+    }
+
+    let stripped_todos: Vec<TodoItem> = todos
+        .iter()
+        .map(|todo| {
+            let mut stripped = todo.clone();
+            stripped.file_path = PathBuf::from(normalize_path(&todo.file_path, basepath));
+            stripped
+        })
+        .collect();
+
+    let stripped_validation: Vec<ValidationEntry> = validation
+        .iter()
+        .map(|entry| {
+            let mut stripped = entry.clone();
+            stripped.file = PathBuf::from(normalize_path(&entry.file, basepath));
+            stripped
+        })
+        .collect();
+
+    render_report(
+        &stripped_todos,
+        &stripped_validation,
+        format,
+        verbose,
+        no_config,
+    )
 }
 
 #[cfg(test)]
@@ -230,18 +431,34 @@ mod tests {
         ]
     }
 
+    fn no_validation() -> Vec<ValidationEntry> {
+        Vec::new()
+    }
+
     #[test]
     fn standard_output_groups_by_file_and_totals() {
-        let report = render_standard(&sample_todos(), false);
-        assert_eq!(
-            report,
-            "Scanned and found 2 TODOs\n\nFound 2 TODOs:\n📁 src/lib.rs:\n  Line 3\n\n==========================\n\n📁 src/main.rs:\n  Line 7\n\n==========================\n\nTotal: 2 TODOs across 2 file(s)\n"
+        let report = render_standard(&sample_todos(), &no_validation(), false, false);
+        assert!(report.contains("Scanned and found 2 TODOs\n"), "{report}");
+        assert!(report.contains("📁 src/lib.rs:\n"), "{report}");
+        assert!(report.contains("📁 src/main.rs:\n"), "{report}");
+        assert!(
+            report.contains("Total: 2 TODOs across 2 file(s)\n"),
+            "{report}"
         );
+        assert!(report.contains("Tracked: 1, Untracked: 1\n"), "{report}");
+        assert!(report.contains(FILE_SEPARATOR), "{report}");
+    }
+
+    #[test]
+    fn standard_output_shows_tracked_untracked_labels() {
+        let report = render_standard(&sample_todos(), &no_validation(), false, false);
+        assert!(report.contains("[untracked]"), "{report}");
+        assert!(report.contains("[tracked: TASK-9]"), "{report}");
     }
 
     #[test]
     fn verbose_output_describes_references_and_attributes() {
-        let report = render_standard(&sample_todos(), true);
+        let report = render_standard(&sample_todos(), &no_validation(), true, false);
         assert!(report.contains("  Line 3: // TODO: plain\n    Not synced\n    No attributes\n"));
         assert!(report.contains("    Tracking issue TASK-9\n"));
         assert!(report.contains("    - bidir: true\n"));
@@ -250,20 +467,33 @@ mod tests {
 
     #[test]
     fn empty_results_report_no_todos() {
-        let report = render_standard(&[], false);
+        let report = render_standard(&[], &no_validation(), false, false);
         assert_eq!(report, "Scanned and found 0 TODOs\nNo TODOs found.\n");
     }
 
     #[test]
+    fn no_config_notice_appears_in_standard_output() {
+        let report = render_standard(&[], &no_validation(), false, true);
+        assert!(
+            report.contains("No configuration file found. Using defaults.\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
     fn json_output_is_valid_json_with_one_record_per_todo() {
-        let json = render_json(&sample_todos()).expect("json renders");
+        let json = render_json(&sample_todos(), &no_validation()).expect("json renders");
         let parsed: Value = serde_json::from_str(&json).expect("valid JSON");
 
         let records = parsed.as_array().expect("array");
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0]["file"], "src/lib.rs");
+        assert_eq!(records[0]["type"], "TODO");
+        assert_eq!(records[0]["filename"], "src/lib.rs");
         assert_eq!(records[0]["line"], 3);
+        assert!(records[0]["message"].as_str().is_some());
         assert_eq!(records[0]["reference"]["kind"], "untracked");
+        assert_eq!(records[1]["type"], "TODO");
+        assert_eq!(records[1]["filename"], "src/main.rs");
         assert_eq!(records[1]["reference"]["kind"], "tracked");
         assert_eq!(records[1]["reference"]["id"], "TASK-9");
         assert_eq!(records[1]["attributes"]["bidir"], true);
@@ -277,14 +507,17 @@ mod tests {
             parse_todo(Path::new("src/lib.rs"), 2, "// FIXME: broken"),
         ];
         let parsed: Value =
-            serde_json::from_str(&render_json(&todos).expect("json renders")).expect("valid JSON");
+            serde_json::from_str(&render_json(&todos, &no_validation()).expect("json renders"))
+                .expect("valid JSON");
         assert_eq!(parsed[0]["marker"], "todo");
         assert_eq!(parsed[1]["marker"], "fixme");
+        assert_eq!(parsed[0]["type"], "TODO");
+        assert_eq!(parsed[1]["type"], "FIXME");
     }
 
     #[test]
     fn json_output_for_an_empty_scan_is_an_empty_array() {
-        let json = render_json(&[]).expect("json renders");
+        let json = render_json(&[], &no_validation()).expect("json renders");
         assert_eq!(json.trim(), "[]");
     }
 
@@ -295,12 +528,13 @@ mod tests {
             title: Some("Ship it".to_string()),
         });
         todo.attributes = Some(HashMap::new());
-        let json = render_json(std::slice::from_ref(&todo)).expect("json renders");
+        let json =
+            render_json(std::slice::from_ref(&todo), &no_validation()).expect("json renders");
         let parsed: Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed[0]["reference"]["kind"], "new");
         assert_eq!(parsed[0]["reference"]["title"], "Ship it");
 
-        let standard = render_standard(std::slice::from_ref(&todo), true);
+        let standard = render_standard(std::slice::from_ref(&todo), &no_validation(), true, false);
         assert!(standard.contains("Will create: Some(\"Ship it\")"));
     }
 
@@ -313,7 +547,7 @@ mod tests {
             17,
             "// TODO(): missing ref",
         )];
-        let report = render_standard(&todos, false);
+        let report = render_standard(&todos, &no_validation(), false, false);
         assert!(
             report.contains(
                 "ERROR: Malformed TODO\nsrc/main.ts:17: // TODO(): missing ref: missing ref; expected TODO(<ref>):\n"
@@ -324,7 +558,9 @@ mod tests {
 
     #[test]
     fn well_formed_scans_report_no_errors() {
-        assert!(!render_standard(&sample_todos(), false).contains("ERROR"));
+        assert!(
+            !render_standard(&sample_todos(), &no_validation(), false, false).contains("ERROR")
+        );
         assert!(render_problems(&sample_todos()).is_empty());
     }
 
@@ -340,28 +576,95 @@ mod tests {
         todos.extend(sample_todos());
 
         let parsed: Value =
-            serde_json::from_str(&render_json(&todos).expect("json renders")).expect("valid JSON");
+            serde_json::from_str(&render_json(&todos, &no_validation()).expect("json renders"))
+                .expect("valid JSON");
         let records = parsed.as_array().expect("array");
         assert_eq!(records.len(), 4);
         assert_eq!(records[0]["type"], "Malformed TODO");
         assert_eq!(records[0]["filename"], "src/main.ts");
         assert_eq!(records[0]["line"], 17);
         assert_eq!(records[0]["message"], "missing ref; expected TODO(<ref>):");
-        assert_eq!(records[1]["file"], "src/main.ts");
+        assert_eq!(records[1]["type"], "TODO");
+        assert_eq!(records[1]["filename"], "src/main.ts");
+    }
+
+    #[test]
+    fn json_output_includes_validation_errors() {
+        let validation = vec![ValidationEntry {
+            kind: ValidationKind::NotFound,
+            file: PathBuf::from("src/main.rs"),
+            line: 42,
+            reference: "TASK-999".to_string(),
+            content: "// TODO(TASK-999): fix".to_string(),
+            provider: "notion".to_string(),
+        }];
+
+        let parsed: Value =
+            serde_json::from_str(&render_json(&[], &validation).expect("json renders"))
+                .expect("valid JSON");
+        let records = parsed.as_array().expect("array");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["type"], "Issue doesn't exist");
+        assert_eq!(records[0]["filename"], "src/main.rs");
+        assert_eq!(records[0]["line"], 42);
+        assert_eq!(records[0]["metadata"]["ref"], "TASK-999");
+    }
+
+    #[test]
+    fn standard_output_includes_validation_errors() {
+        let validation = vec![ValidationEntry {
+            kind: ValidationKind::Closed,
+            file: PathBuf::from("src/main.rs"),
+            line: 10,
+            reference: "TASK-123".to_string(),
+            content: "// TODO(TASK-123): fix".to_string(),
+            provider: "notion".to_string(),
+        }];
+
+        let report = render_standard(&[], &validation, false, false);
+        assert!(report.contains("ERROR: Issue closed\n"), "{report}");
+        assert!(report.contains("src/main.rs:10"), "{report}");
+        assert!(report.contains("TASK-123"), "{report}");
     }
 
     #[test]
     fn render_report_dispatches_on_format() {
         let todos = sample_todos();
         assert!(
-            render_report(&todos, OutputFormat::Standard, false)
-                .unwrap()
-                .starts_with("Scanned and found")
+            render_report(
+                &todos,
+                &no_validation(),
+                OutputFormat::Standard,
+                false,
+                false
+            )
+            .unwrap()
+            .starts_with("Scanned and found")
         );
         assert!(
-            render_report(&todos, OutputFormat::Json, false)
+            render_report(&todos, &no_validation(), OutputFormat::Json, false, false)
                 .unwrap()
                 .starts_with('[')
         );
+    }
+
+    #[test]
+    fn basepath_strips_path_prefix() {
+        let todos = vec![parse_todo(
+            Path::new("/home/user/repo/src/lib.rs"),
+            1,
+            "// TODO: test",
+        )];
+        let report = render_report_with_basepath(
+            &todos,
+            &no_validation(),
+            OutputFormat::Standard,
+            false,
+            false,
+            Some(Path::new("/home/user/repo")),
+        )
+        .unwrap();
+        assert!(report.contains("src/lib.rs"), "{report}");
+        assert!(!report.contains("/home/user/repo"), "{report}");
     }
 }

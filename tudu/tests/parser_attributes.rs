@@ -4,9 +4,6 @@
 //! tests pin what a user gets out of a scan: the parsed values that reach the
 //! report, and the error format the PRD documents for a TODO that cannot be
 //! read.
-//!
-//! The command is still `tudu <PATH>`; `m1-scan-command` turns it into
-//! `tudu scan <PATH>` and only [`scan`] has to change.
 
 mod support;
 
@@ -21,6 +18,7 @@ const NO_PROVIDERS: &str = "mode: validate\noutput:\n  format: standard\n";
 fn scan(tree: &TempTree, extra: &[&str]) -> String {
     let output = Command::cargo_bin("tudu")
         .expect("the binary is built")
+        .arg("scan")
         .arg(tree.path())
         .args(extra)
         .output()

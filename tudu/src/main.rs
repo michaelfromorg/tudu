@@ -16,7 +16,7 @@ async fn main() -> ExitCode {
     dotenvy::dotenv().ok();
 
     let args = Args::parse();
-    init_tracing(args.verbose);
+    init_tracing(args.verbose());
 
     match cli::run(&args).await {
         Ok(()) => ExitCode::SUCCESS,
