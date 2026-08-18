@@ -412,6 +412,432 @@ pub fn render_report_with_basepath(
     )
 }
 
+// ===========================================================================
+// `tudu sync` and `tudu file` output rendering.
+// ===========================================================================
+
+/// Renders a sync result for the CLI.
+///
+/// `apply` controls the wording: dry-run uses "planned" language, apply uses
+/// "applied"/"updated" language (VAL-CMD-006).
+pub fn render_sync_report(
+    result: &crate::sync::SyncResult,
+    format: OutputFormat,
+    verbose: bool,
+    apply: bool,
+) -> Result<String> {
+    match format {
+        OutputFormat::Standard => Ok(render_sync_standard(result, verbose, apply)),
+        OutputFormat::Json => render_sync_json(result, apply),
+    }
+}
+
+/// Renders a file result for the CLI.
+pub fn render_file_report(
+    result: &crate::sync::FileResult,
+    format: OutputFormat,
+    verbose: bool,
+    apply: bool,
+) -> Result<String> {
+    match format {
+        OutputFormat::Standard => Ok(render_file_standard(result, verbose, apply)),
+        OutputFormat::Json => render_file_json(result, apply),
+    }
+}
+
+/// The action label for an [`crate::reconciler::Action`].
+fn action_label(action: &crate::reconciler::Action) -> &'static str {
+    match action {
+        crate::reconciler::Action::Noop { .. } => "no-op",
+        crate::reconciler::Action::Create { .. } => "create",
+        crate::reconciler::Action::UpdateIssue { .. } => "update",
+        crate::reconciler::Action::RewriteComment { .. } => "rewrite",
+        crate::reconciler::Action::Annotate { .. } => "annotate",
+        crate::reconciler::Action::Remove { .. } => "remove",
+        crate::reconciler::Action::Close { .. } => "close",
+        crate::reconciler::Action::Conflict { .. } => "conflict",
+        crate::reconciler::Action::Error { .. } => "error",
+        crate::reconciler::Action::Decision { .. } => "decision",
+        crate::reconciler::Action::Warning { .. } => "warning",
+    }
+}
+
+/// Extracts the reference from an action, when it has one.
+fn action_reference(action: &crate::reconciler::Action) -> Option<&str> {
+    match action {
+        crate::reconciler::Action::Create { target, .. } => target.reference.as_deref(),
+        crate::reconciler::Action::UpdateIssue { target, .. } => target.reference.as_deref(),
+        crate::reconciler::Action::RewriteComment { target, .. } => target.reference.as_deref(),
+        crate::reconciler::Action::Annotate { reference, .. }
+        | crate::reconciler::Action::Remove { reference, .. }
+        | crate::reconciler::Action::Close { reference, .. }
+        | crate::reconciler::Action::Conflict { reference, .. }
+        | crate::reconciler::Action::Decision { reference, .. } => Some(reference.as_str()),
+        crate::reconciler::Action::Error { reference, .. } => reference.as_deref(),
+        crate::reconciler::Action::Warning { reference, .. } => reference.as_deref(),
+        crate::reconciler::Action::Noop { target, .. } => target.reference.as_deref(),
+    }
+}
+
+/// Extracts the file/line from an action, when it has one.
+fn action_location(action: &crate::reconciler::Action) -> Option<(String, usize)> {
+    match action {
+        crate::reconciler::Action::Noop { target }
+        | crate::reconciler::Action::Create { target, .. }
+        | crate::reconciler::Action::UpdateIssue { target, .. }
+        | crate::reconciler::Action::RewriteComment { target, .. }
+        | crate::reconciler::Action::Annotate { target, .. }
+        | crate::reconciler::Action::Remove { target, .. } => {
+            Some((target.file.display().to_string(), target.line))
+        }
+        _ => None,
+    }
+}
+
+/// Renders the human-readable sync report.
+fn render_sync_standard(result: &crate::sync::SyncResult, verbose: bool, apply: bool) -> String {
+    let mut out = String::new();
+    let mode = if apply { "applied" } else { "dry-run" };
+
+    out.push_str(&format!("Sync ({mode})\n"));
+    out.push_str(&format!(
+        "{} action(s) planned\n",
+        result.plan.actions.len()
+    ));
+
+    for action in &result.plan.actions {
+        let label = action_label(action);
+        let reference = action_reference(action).unwrap_or("");
+        let (file, line) = action_location(action).unwrap_or((String::new(), 0));
+
+        let detail = match action {
+            crate::reconciler::Action::Noop { .. } => {
+                format!("  {label}: {file}:{line} {reference}")
+            }
+            crate::reconciler::Action::Create { new_issue, .. } => {
+                format!(
+                    "  {label}: {file}:{line} → \"{title}\"",
+                    title = new_issue.title
+                )
+            }
+            crate::reconciler::Action::UpdateIssue { patch, .. } => {
+                let title = patch.title.as_deref().unwrap_or("");
+                format!("  {label}: {reference} → \"{title}\"")
+            }
+            crate::reconciler::Action::RewriteComment { new_text, .. } => {
+                format!("  {label}: {file}:{line} {reference} → \"{new_text}\"")
+            }
+            crate::reconciler::Action::Annotate { .. } => {
+                format!("  {label}: {file}:{line} {reference} (mark closed)")
+            }
+            crate::reconciler::Action::Remove { .. } => {
+                format!("  {label}: {file}:{line} {reference} (delete TODO)")
+            }
+            crate::reconciler::Action::Close { reason, .. } => {
+                format!("  {label}: {reference} ({reason:?})")
+            }
+            crate::reconciler::Action::Conflict { reason, .. } => {
+                format!("  {label}: {reference} — {reason}")
+            }
+            crate::reconciler::Action::Error { message, .. } => {
+                format!("  {label}: {reference} — {message}")
+            }
+            crate::reconciler::Action::Decision { prompt, .. } => {
+                format!("  {label}: {reference} — {prompt}")
+            }
+            crate::reconciler::Action::Warning { message, .. } => {
+                format!("  {label}: {reference} — {message}")
+            }
+        };
+        out.push_str(&detail);
+        out.push('\n');
+
+        if verbose && let crate::reconciler::Action::Create { new_issue, .. } = action {
+            if !new_issue.labels.is_empty() {
+                out.push_str(&format!("    labels: {}\n", new_issue.labels.join(", ")));
+            }
+            if let Some(assignee) = &new_issue.assignee {
+                out.push_str(&format!("    assignee: {assignee}\n"));
+            }
+            if let Some(due) = &new_issue.due {
+                out.push_str(&format!("    due: {due}\n"));
+            }
+        }
+    }
+
+    // Report completed actions (apply mode).
+    if apply {
+        if !result.created.is_empty() {
+            out.push_str(&format!("\nCreated {} issue(s)\n", result.created.len()));
+            for issue in &result.created {
+                out.push_str(&format!("  {} → {}\n", issue.identifier, issue.title));
+            }
+        }
+        if !result.updated.is_empty() {
+            out.push_str(&format!("\nUpdated {} issue(s)\n", result.updated.len()));
+            for reference in &result.updated {
+                out.push_str(&format!("  {reference}\n"));
+            }
+        }
+        if !result.closed.is_empty() {
+            out.push_str(&format!("\nClosed {} issue(s)\n", result.closed.len()));
+            for reference in &result.closed {
+                out.push_str(&format!("  {reference}\n"));
+            }
+        }
+    }
+
+    // Patches written (dry-run).
+    if !apply && !result.writes.patches.is_empty() {
+        out.push_str(&format!(
+            "\n{} patch(es) written\n",
+            result.writes.patches.len()
+        ));
+        for patch in &result.writes.patches {
+            out.push_str(&format!("  {}\n", patch.path.display()));
+        }
+    }
+
+    // Files edited (apply).
+    if apply && !result.writes.applied.is_empty() {
+        out.push_str(&format!(
+            "\n{} file(s) edited\n",
+            result.writes.applied.len()
+        ));
+        for file in &result.writes.applied {
+            out.push_str(&format!("  {}\n", file.display()));
+        }
+    }
+
+    // Skipped edits (lost anchors).
+    if !result.writes.skipped.is_empty() {
+        out.push_str(&format!(
+            "\n{} edit(s) skipped (lost anchor)\n",
+            result.writes.skipped.len()
+        ));
+        for edit in &result.writes.skipped {
+            out.push_str(&format!("  {}:{}\n", edit.file.display(), edit.line));
+        }
+    }
+
+    // Errors.
+    if !result.errors.is_empty() {
+        out.push_str(&format!("\n{} error(s)\n", result.errors.len()));
+        for error in &result.errors {
+            out.push_str(&format!("  {error}\n"));
+        }
+    }
+
+    out
+}
+
+/// A JSON record for a sync action.
+#[derive(Serialize)]
+struct SyncActionRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    action: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+/// Renders the JSON sync report.
+fn render_sync_json(result: &crate::sync::SyncResult, apply: bool) -> Result<String> {
+    let status = if apply { "applied" } else { "planned" };
+    let records: Vec<SyncActionRecord> = result
+        .plan
+        .actions
+        .iter()
+        .map(|action| {
+            let label = action_label(action);
+            let reference = action_reference(action).map(str::to_string);
+            let (file, line) = match action_location(action) {
+                Some((f, l)) => (Some(f), Some(l)),
+                None => (None, None),
+            };
+            let file_str = file.filter(|s: &String| !s.is_empty());
+            let message = match action {
+                crate::reconciler::Action::Conflict { reason, .. } => Some(reason.clone()),
+                crate::reconciler::Action::Error { message, .. } => Some(message.clone()),
+                crate::reconciler::Action::Decision { prompt, .. } => Some(prompt.clone()),
+                crate::reconciler::Action::Warning { message, .. } => Some(message.clone()),
+                _ => None,
+            };
+            SyncActionRecord {
+                kind: label.to_string(),
+                action: label.to_string(),
+                status,
+                reference,
+                file: file_str,
+                line: line.filter(|&l| l > 0),
+                message,
+            }
+        })
+        .collect();
+
+    // Include errors as records too.
+    let mut all_records: Vec<Value> = records
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(crate::error::TuduError::Json)?;
+
+    for error in &result.errors {
+        all_records.push(json!({
+            "type": "error",
+            "action": "error",
+            "status": if apply { "failed" } else { "planned" },
+            "message": error,
+        }));
+    }
+
+    let json = serde_json::to_string_pretty(&all_records).map_err(crate::error::TuduError::Json)?;
+    Ok(format!("{json}\n"))
+}
+
+/// Renders the human-readable file report.
+fn render_file_standard(result: &crate::sync::FileResult, _verbose: bool, apply: bool) -> String {
+    let mut out = String::new();
+    let mode = if apply { "applied" } else { "dry-run" };
+
+    out.push_str(&format!("File ({mode})\n"));
+
+    if !result.filed.is_empty() {
+        out.push_str(&format!("{} issue(s) filed\n", result.filed.len()));
+        for filed in &result.filed {
+            let ref_str = if filed.issue.identifier.is_empty() {
+                "(planned)".to_string()
+            } else {
+                filed.issue.identifier.clone()
+            };
+            out.push_str(&format!(
+                "  Filed {ref_str} for TODO in {}:{}\n",
+                filed.file.display(),
+                filed.line
+            ));
+            if apply && !filed.title.is_empty() {
+                out.push_str(&format!("    title: \"{}\"\n", filed.title));
+            }
+        }
+    }
+
+    if !result.skipped.is_empty() {
+        out.push_str(&format!("\n{} TODO(s) skipped\n", result.skipped.len()));
+        for (file, line) in &result.skipped {
+            out.push_str(&format!("  {}:{}\n", file.display(), line));
+        }
+    }
+
+    if !apply && !result.writes.patches.is_empty() {
+        out.push_str(&format!(
+            "\n{} patch(es) written\n",
+            result.writes.patches.len()
+        ));
+        for patch in &result.writes.patches {
+            out.push_str(&format!("  {}\n", patch.path.display()));
+        }
+    }
+
+    if apply && !result.writes.applied.is_empty() {
+        out.push_str(&format!(
+            "\n{} file(s) edited\n",
+            result.writes.applied.len()
+        ));
+        for file in &result.writes.applied {
+            out.push_str(&format!("  {}\n", file.display()));
+        }
+    }
+
+    if !result.errors.is_empty() {
+        out.push_str(&format!("\n{} error(s)\n", result.errors.len()));
+        for error in &result.errors {
+            out.push_str(&format!(
+                "  {}:{} — {}\n",
+                error.file.display(),
+                error.line,
+                error.error
+            ));
+        }
+    }
+
+    out
+}
+
+/// A JSON record for a filed issue.
+#[derive(Serialize)]
+struct FileRecord {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Renders the JSON file report.
+fn render_file_json(result: &crate::sync::FileResult, apply: bool) -> Result<String> {
+    let status = if apply { "filed" } else { "planned" };
+    let mut records: Vec<FileRecord> = Vec::new();
+
+    for filed in &result.filed {
+        let reference = if filed.issue.identifier.is_empty() {
+            None
+        } else {
+            Some(filed.issue.identifier.clone())
+        };
+        records.push(FileRecord {
+            kind: "filed",
+            status,
+            file: Some(filed.file.display().to_string()),
+            line: Some(filed.line),
+            reference,
+            title: Some(filed.title.clone()),
+            error: None,
+        });
+    }
+
+    for (file, line) in &result.skipped {
+        records.push(FileRecord {
+            kind: "skipped",
+            status: "skipped",
+            file: Some(file.display().to_string()),
+            line: Some(*line),
+            reference: None,
+            title: None,
+            error: None,
+        });
+    }
+
+    for error in &result.errors {
+        records.push(FileRecord {
+            kind: "error",
+            status: "failed",
+            file: Some(error.file.display().to_string()),
+            line: Some(error.line),
+            reference: None,
+            title: None,
+            error: Some(error.error.clone()),
+        });
+    }
+
+    let json = serde_json::to_string_pretty(&records).map_err(crate::error::TuduError::Json)?;
+    Ok(format!("{json}\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

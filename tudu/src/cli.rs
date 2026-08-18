@@ -28,6 +28,10 @@ pub struct Args {
 pub enum Command {
     /// Scan a file or directory for TODO comments and validate tracked references.
     Scan(ScanArgs),
+    /// Reconcile TODO comments with issue tracker state.
+    Sync(SyncArgs),
+    /// File untracked TODOs as issues in the configured tracker.
+    File(FileArgs),
 }
 
 /// Arguments for the `tudu scan` subcommand.
@@ -38,6 +42,77 @@ pub struct ScanArgs {
     pub path: Option<PathBuf>,
 
     /// Show verbose output (per-TODO reference, attributes, and full line content).
+    #[arg(short, long)]
+    pub verbose: bool,
+
+    /// Output format: standard or json (overrides config).
+    #[arg(long, value_name = "FORMAT")]
+    pub format: Option<String>,
+
+    /// Configuration file to use (defaults to <basepath>/.tudu.yaml).
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Directory that relative configuration paths resolve against.
+    #[arg(long, value_name = "DIR")]
+    pub basepath: Option<PathBuf>,
+}
+
+/// Arguments for the `tudu sync` subcommand.
+#[derive(Parser, Debug, Clone)]
+pub struct SyncArgs {
+    /// File or directory to sync (defaults to the current directory).
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
+
+    /// Show the planned changes without writing files or posting tracker updates.
+    /// (This is the default; `--apply` overrides it.)
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Apply planned changes: edit files in place and post tracker updates.
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Show verbose output (per-file/provider planning details).
+    #[arg(short, long)]
+    pub verbose: bool,
+
+    /// Output format: standard or json (overrides config).
+    #[arg(long, value_name = "FORMAT")]
+    pub format: Option<String>,
+
+    /// Configuration file to use (defaults to <basepath>/.tudu.yaml).
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Directory that relative configuration paths resolve against.
+    #[arg(long, value_name = "DIR")]
+    pub basepath: Option<PathBuf>,
+}
+
+/// Arguments for the `tudu file` subcommand.
+#[derive(Parser, Debug, Clone)]
+pub struct FileArgs {
+    /// File or directory to file TODOs from (defaults to the current directory).
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
+
+    /// Database to file issues into (overrides the TODO's `db` attribute and
+    /// the configured `default_database`).
+    #[arg(long, value_name = "NAME")]
+    pub db: Option<String>,
+
+    /// Prompt per-TODO before filing (batch mode is the default).
+    #[arg(short, long)]
+    pub interactive: bool,
+
+    /// Apply: create issues and rewrite TODOs in place. Without this flag,
+    /// patches are written but no issues are created.
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Show verbose output.
     #[arg(short, long)]
     pub verbose: bool,
 
@@ -91,6 +166,8 @@ impl Args {
     pub fn verbose(&self) -> bool {
         match &self.command {
             Command::Scan(scan) => scan.verbose,
+            Command::Sync(sync) => sync.verbose,
+            Command::File(file) => file.verbose,
         }
     }
 }
@@ -99,6 +176,8 @@ impl Args {
 pub async fn run(args: &Args) -> anyhow::Result<()> {
     match &args.command {
         Command::Scan(scan_args) => run_scan(scan_args).await,
+        Command::Sync(sync_args) => run_sync_command(sync_args).await,
+        Command::File(file_args) => run_file_command(file_args).await,
     }
 }
 
@@ -147,6 +226,243 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `tudu sync`
+// ---------------------------------------------------------------------------
+
+/// Runs the `tudu sync` subcommand.
+async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
+    let basepath = sync_basepath(args);
+    let config =
+        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+
+    let format = resolve_sync_format(args, &config)?;
+    let verbose = args.verbose || config.output.verbose;
+
+    let options = scanner::ScanOptions::from_config(&config.scan);
+    let scan_path = sync_scan_path(args);
+    let todos = scanner::scan_path_with(&scan_path, &options)
+        .with_context(|| format!("failed to scan '{}'", scan_path.display()))?;
+
+    let registry = build_validation_registry(&config)?;
+
+    let state_path = resolve_state_path(&config, &basepath);
+    let state = crate::state::StateFile::load(&state_path)
+        .context("failed to load state")?
+        .unwrap_or_default();
+
+    let contents = read_file_contents(&todos);
+
+    let apply = args.apply && !args.dry_run;
+    let approval = crate::reconciler::Approval::NonInteractive;
+
+    let input = crate::sync::SyncInput {
+        todos: &todos,
+        registry: &registry,
+        state: &state,
+        policy: &config.sync,
+        contents: &contents,
+        approval,
+        apply,
+    };
+
+    let result = crate::sync::run_sync(&input).await;
+
+    let report = output::render_sync_report(&result, format, verbose, apply)?;
+    print!("{report}");
+
+    if apply && result.errors.is_empty() {
+        result.new_state.save(&state_path)?;
+    }
+
+    if !result.errors.is_empty() {
+        let count = result.errors.len();
+        return Err(anyhow::anyhow!("sync completed with {count} error(s)"));
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `tudu file`
+// ---------------------------------------------------------------------------
+
+/// Runs the `tudu file` subcommand.
+async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
+    let basepath = file_basepath(args);
+    let config =
+        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+
+    let format = resolve_file_format(args, &config)?;
+    let verbose = args.verbose || config.output.verbose;
+
+    // VAL-CMD-027: validate --db against the configured Notion databases.
+    if let Some(db) = &args.db {
+        validate_db_name(&config, db)?;
+    }
+
+    let options = scanner::ScanOptions::from_config(&config.scan);
+    let scan_path = file_scan_path(args);
+    let todos = scanner::scan_path_with(&scan_path, &options)
+        .with_context(|| format!("failed to scan '{}'", scan_path.display()))?;
+
+    let registry = build_validation_registry(&config)?;
+
+    if registry.is_empty() {
+        return Err(anyhow::anyhow!(
+            "no providers configured; cannot file issues"
+        ));
+    }
+
+    let state_path = resolve_state_path(&config, &basepath);
+    let state = crate::state::StateFile::load(&state_path)
+        .context("failed to load state")?
+        .unwrap_or_default();
+
+    let contents = read_file_contents(&todos);
+
+    let stdin = tokio::io::stdin();
+    let mut stdin_buf = tokio::io::BufReader::new(stdin);
+    let mut input = crate::sync::FileInput {
+        todos: &todos,
+        registry: &registry,
+        state: &state,
+        policy: &config.sync,
+        contents: &contents,
+        db: args.db.as_deref(),
+        interactive: args.interactive,
+        apply: args.apply,
+        reader: &mut stdin_buf,
+    };
+
+    let result = crate::sync::run_file(&mut input).await;
+
+    let report = output::render_file_report(&result, format, verbose, args.apply)?;
+    print!("{report}");
+
+    if args.apply && result.errors.is_empty() {
+        result.new_state.save(&state_path)?;
+    }
+
+    if !result.errors.is_empty() {
+        let count = result.errors.len();
+        return Err(anyhow::anyhow!("file completed with {count} error(s)"));
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers for sync/file commands.
+// ---------------------------------------------------------------------------
+
+/// Validates that `db` is a configured Notion database name.
+fn validate_db_name(config: &Config, db: &str) -> anyhow::Result<()> {
+    if let Some(crate::config::ProviderConfig::Notion(notion)) =
+        config.provider_of_kind(ProviderKind::Notion)
+    {
+        if notion.databases.contains_key(db) {
+            return Ok(());
+        }
+        return Err(anyhow::anyhow!(
+            "unknown database '{db}'; configured databases: {}",
+            notion
+                .databases
+                .keys()
+                .map(|k| format!("'{k}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    // No Notion provider: --db is not applicable but not an error per se;
+    // the provider will surface it if needed.
+    Ok(())
+}
+
+/// Reads the current content of every file that holds a TODO.
+fn read_file_contents(todos: &[TodoItem]) -> std::collections::BTreeMap<PathBuf, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for todo in todos {
+        let path = &todo.file_path;
+        if map.contains_key(path) {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(path) {
+            map.insert(path.clone(), content);
+        }
+    }
+    map
+}
+
+/// Resolves the state file path relative to the basepath.
+fn resolve_state_path(config: &Config, basepath: &Path) -> PathBuf {
+    let state_file = &config.sync.state_file;
+    if state_file.is_absolute() {
+        return state_file.clone();
+    }
+    basepath.join(state_file)
+}
+
+/// The path to scan for `tudu sync`, defaulting to the current directory.
+fn sync_scan_path(args: &SyncArgs) -> PathBuf {
+    args.path.clone().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The basepath for `tudu sync`.
+fn sync_basepath(args: &SyncArgs) -> PathBuf {
+    if let Some(basepath) = &args.basepath {
+        return basepath.clone();
+    }
+    let path = sync_scan_path(args);
+    if path.is_dir() {
+        return path;
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The path to scan for `tudu file`, defaulting to the current directory.
+fn file_scan_path(args: &FileArgs) -> PathBuf {
+    args.path.clone().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The basepath for `tudu file`.
+fn file_basepath(args: &FileArgs) -> PathBuf {
+    if let Some(basepath) = &args.basepath {
+        return basepath.clone();
+    }
+    let path = file_scan_path(args);
+    if path.is_dir() {
+        return path;
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Resolves the output format for `tudu sync`.
+fn resolve_sync_format(args: &SyncArgs, config: &Config) -> Result<OutputFormat, TuduError> {
+    match args.format.as_deref() {
+        Some(value) => value.parse().map_err(|_| TuduError::InvalidOutputFormat {
+            value: value.to_string(),
+        }),
+        None => Ok(config.output.format),
+    }
+}
+
+/// Resolves the output format for `tudu file`.
+fn resolve_file_format(args: &FileArgs, config: &Config) -> Result<OutputFormat, TuduError> {
+    match args.format.as_deref() {
+        Some(value) => value.parse().map_err(|_| TuduError::InvalidOutputFormat {
+            value: value.to_string(),
+        }),
+        None => Ok(config.output.format),
+    }
 }
 
 /// Returns the basepath to strip from reported paths, if any.

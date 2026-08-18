@@ -796,7 +796,7 @@ fn comment_text_for(todos: &[TodoItem], target: &TodoTarget) -> String {
 /// The title is the explicit `new="..."` title when present, otherwise the
 /// comment text after the colon. Attributes translate to labels, assignee,
 /// due, and provider-specific properties (VAL-SYNC-069).
-fn new_issue_for(todo: &TodoItem, new_title: Option<&str>) -> NewIssue {
+pub(crate) fn new_issue_for(todo: &TodoItem, new_title: Option<&str>) -> NewIssue {
     let title = new_title
         .map(str::to_string)
         .filter(|t| !t.is_empty())
@@ -854,6 +854,12 @@ fn apply_attribute_to_new_issue(new: &mut NewIssue, key: &str, value: &TodoAttri
             if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
                 new.due = Some(date);
             }
+        }
+        ("status", TodoAttributeValue::Text(value)) => {
+            new.properties.insert("status".to_string(), value.clone());
+        }
+        ("db", TodoAttributeValue::Text(value)) => {
+            new.properties.insert("db".to_string(), value.clone());
         }
         (key, TodoAttributeValue::Text(value)) if key.starts_with("prop.") => {
             new.properties.insert(key.to_string(), value.clone());
