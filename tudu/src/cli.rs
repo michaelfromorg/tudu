@@ -9,7 +9,10 @@ use crate::config::{Config, DEFAULT_CONFIG_FILE, OutputFormat, ProviderConfig, P
 use crate::error::TuduError;
 use crate::output::{self, ValidationEntry, ValidationKind};
 use crate::parser::TodoItem;
-use crate::providers::{GithubProvider, NotionProvider, ProviderEntry, ProviderRegistry, Route};
+use crate::providers::{
+    GithubProvider, GitlabProvider, JiraProvider, NotionProvider, ProviderEntry, ProviderRegistry,
+    Route,
+};
 use crate::scanner;
 
 /// Keep TODO comments in sync with your issue tracker.
@@ -299,6 +302,24 @@ fn build_validation_registry(
                 let entry = ProviderEntry::new(
                     name.clone(),
                     ProviderKind::Github,
+                    std::sync::Arc::new(provider),
+                );
+                registry.push(entry);
+            }
+            ProviderConfig::Gitlab(gitlab) => {
+                let provider = GitlabProvider::new(gitlab)?;
+                let entry = ProviderEntry::new(
+                    name.clone(),
+                    ProviderKind::Gitlab,
+                    std::sync::Arc::new(provider),
+                );
+                registry.push(entry);
+            }
+            ProviderConfig::Jira(jira) => {
+                let provider = JiraProvider::new(jira)?;
+                let entry = ProviderEntry::new(
+                    name.clone(),
+                    ProviderKind::Jira,
                     std::sync::Arc::new(provider),
                 );
                 registry.push(entry);

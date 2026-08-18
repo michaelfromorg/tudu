@@ -1,0 +1,1125 @@
+//! Jira (Cloud REST API v3) provider.
+//!
+//! Implements the [`IssueProvider`] trait over the Jira REST API v3. Issues
+//! are addressed by their key (`PROJ-456`), and references use the qualified
+//! form `jira:PROJ-456` or the shorthand `PROJ-456` (resolved against the
+//! configured project).
+//!
+//! Authentication is HTTP Basic with the user's email and API token
+//! (`Authorization: Basic base64(email:api_token)`), resolved from
+//! `JIRA_API_TOKEN` (or `JIRA_TOKEN`) plus the configured `email`.
+//!
+//! Descriptions are encoded as Atlassian Document Format (ADF) — structured
+//! JSON (`type: doc`, `version: 1`, paragraph/text content) — never plain
+//! strings. Assignee changes go through the separate `/assignee` endpoint
+//! with an `accountId` (and the `-1` sentinel to unassign). Closing is a
+//! two-step transition: `GET /issue/{key}/transitions`, select a transition
+//! whose target `statusCategory.key` is `done`, then
+//! `POST /issue/{key}/transitions`.
+
+use async_trait::async_trait;
+use serde::Deserialize;
+
+use super::{CloseReason, Issue, IssuePatch, IssueProvider, IssueState, NewIssue, ProviderError};
+use crate::config::{JiraConfig, ProviderKind, resolve_token};
+
+/// The default issue type used when `NewIssue.properties` does not specify
+/// an `issuetype`.
+const DEFAULT_ISSUE_TYPE: &str = "Task";
+
+/// Subset of a Jira `IssueBean` response that [`JiraProvider`] needs.
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct IssueBean {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    key: String,
+    #[serde(default, rename = "self")]
+    self_url: Option<String>,
+    #[serde(default)]
+    fields: IssueFields,
+}
+
+/// The `fields` object of a Jira issue.
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+struct IssueFields {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    status: Option<Status>,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    assignee: Option<Assignee>,
+    #[serde(default)]
+    duedate: Option<String>,
+}
+
+/// A Jira status, with its status category.
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct Status {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "statusCategory")]
+    status_category: StatusCategory,
+}
+
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+struct StatusCategory {
+    #[serde(default)]
+    key: String,
+}
+
+/// A Jira assignee.
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+struct Assignee {
+    #[serde(default, rename = "accountId")]
+    account_id: Option<String>,
+    #[serde(default, rename = "displayName")]
+    display_name: String,
+}
+
+/// A transitions list response.
+#[derive(Debug, Deserialize)]
+struct TransitionsResponse {
+    #[serde(default)]
+    transitions: Vec<Transition>,
+}
+
+/// A single available transition.
+#[derive(Debug, Deserialize)]
+struct Transition {
+    id: String,
+    #[serde(default)]
+    to: TransitionTarget,
+}
+
+/// The `to` status of a transition.
+#[derive(Debug, Default, Deserialize)]
+struct TransitionTarget {
+    #[serde(default, rename = "statusCategory")]
+    status_category: StatusCategory,
+}
+
+/// A Jira-backed issue provider bound to a single project.
+pub struct JiraProvider {
+    client: reqwest::Client,
+    base_url: String,
+    server: String,
+    project: String,
+}
+
+impl JiraProvider {
+    /// Builds a Jira provider from a [`JiraConfig`].
+    ///
+    /// Returns [`ProviderError::Unauthorized`] before any network access when
+    /// no token or email can be resolved.
+    pub fn new(config: &JiraConfig) -> Result<Self, ProviderError> {
+        let token = resolve_token(config.token.as_deref(), ProviderKind::Jira)
+            .ok_or(ProviderError::Unauthorized)?;
+        let email = config
+            .email
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .ok_or(ProviderError::Unauthorized)?;
+
+        let credentials = format!("{email}:{token}");
+        let encoded = base64_standard(credentials.as_bytes());
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "Authorization",
+            format!("Basic {encoded}")
+                .parse()
+                .map_err(|_| ProviderError::Unauthorized)?,
+        );
+
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .map_err(ProviderError::from)?;
+
+        Ok(Self {
+            client,
+            base_url: config.base_url().trim_end_matches('/').to_string(),
+            server: config.server.trim_end_matches('/').to_string(),
+            project: config.project.clone(),
+        })
+    }
+
+    /// The web URL for an issue key (`{server}/browse/{key}`).
+    fn browse_url(&self, key: &str) -> String {
+        format!("{}/browse/{key}", self.server)
+    }
+
+    /// Validates that `key` is a well-formed Jira key (`PROJ-123`) whose
+    /// project prefix matches the configured project.
+    fn validate_key(&self, key: &str) -> Option<String> {
+        let key = key.trim();
+        let (prefix, number) = key.split_once('-')?;
+        if prefix.is_empty() || number.is_empty() {
+            return None;
+        }
+        if !prefix
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return None;
+        }
+        if !number.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if prefix != self.project {
+            return None;
+        }
+        Some(key.to_string())
+    }
+
+    /// Parses a reference into the Jira key, requiring the configured
+    /// project.
+    ///
+    /// Accepts `jira:PROJ-456` and shorthand `PROJ-456` (only when the
+    /// project matches this provider), and a bare key (used internally).
+    fn resolve_key(&self, reference: &str) -> Option<String> {
+        let reference = reference.trim();
+        let key = if let Some(rest) = reference.strip_prefix("jira:") {
+            rest.trim()
+        } else {
+            reference
+        };
+        self.validate_key(key)
+    }
+
+    /// Maps a Jira `IssueBean` into the normalized [`Issue`] type.
+    fn issue_from_response(&self, payload: IssueBean) -> Issue {
+        let raw = serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null);
+        let state = payload
+            .fields
+            .status
+            .as_ref()
+            .map(|status| match status.status_category.key.as_str() {
+                "done" => IssueState::Done,
+                "indeterminate" => IssueState::InProgress,
+                _ => IssueState::Open,
+            })
+            .unwrap_or(IssueState::Open);
+        let labels = payload
+            .fields
+            .labels
+            .into_iter()
+            .filter(|name| !name.is_empty())
+            .collect();
+        let assignees = payload
+            .fields
+            .assignee
+            .as_ref()
+            .into_iter()
+            .filter_map(|assignee| {
+                assignee
+                    .account_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| {
+                        if !assignee.display_name.is_empty() {
+                            Some(assignee.display_name.clone())
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .collect();
+        let due = payload
+            .fields
+            .duedate
+            .as_deref()
+            .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
+
+        Issue {
+            id: payload.id,
+            identifier: payload.key.clone(),
+            title: payload.fields.summary,
+            state,
+            labels,
+            assignees,
+            due,
+            url: Some(self.browse_url(&payload.key)),
+            raw,
+        }
+    }
+
+    /// Sends a request and maps the response status to a [`ProviderError`]
+    /// when it is not `expected`. A 204 response is allowed when `expected`
+    /// is `NO_CONTENT`.
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        expected: reqwest::StatusCode,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let response = request.send().await.map_err(ProviderError::from)?;
+        let status = response.status();
+        if status == expected {
+            return Ok(response);
+        }
+        Err(self.map_error(status, response).await)
+    }
+
+    /// Maps a non-success response to a [`ProviderError`].
+    async fn map_error(
+        &self,
+        status: reqwest::StatusCode,
+        response: reqwest::Response,
+    ) -> ProviderError {
+        match status {
+            reqwest::StatusCode::NOT_FOUND => {
+                ProviderError::NotFound(format!("jira issue not found ({status})"))
+            }
+            reqwest::StatusCode::UNAUTHORIZED => ProviderError::Unauthorized,
+            reqwest::StatusCode::FORBIDDEN => ProviderError::Forbidden,
+            reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let retry_after = response
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                ProviderError::RateLimited { retry_after }
+            }
+            status if status.is_server_error() => {
+                ProviderError::Network(format!("jira server error ({status})"))
+            }
+            status => {
+                let message = response.text().await.unwrap_or_default();
+                ProviderError::ApiError {
+                    status: status.as_u16(),
+                    message,
+                }
+            }
+        }
+    }
+
+    /// Fetches an issue by key, mapping the response to [`Issue`].
+    async fn fetch_by_key(&self, key: &str) -> Result<Issue, ProviderError> {
+        let url = format!("{}/issue/{key}", self.base_url);
+        let request = self.client.get(&url);
+        let response = self.send(request, reqwest::StatusCode::OK).await?;
+        let payload: IssueBean = response.json().await.map_err(ProviderError::from)?;
+        Ok(self.issue_from_response(payload))
+    }
+
+    /// Converts a plain-text description into Atlassian Document Format.
+    ///
+    /// Each line becomes a paragraph containing a single text node. An empty
+    /// description becomes a single empty paragraph.
+    fn adf_description(description: &str) -> serde_json::Value {
+        let paragraphs: Vec<serde_json::Value> = description
+            .split('\n')
+            .map(|line| {
+                serde_json::json!({
+                    "type": "paragraph",
+                    "content": [{ "type": "text", "text": line }]
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "type": "doc",
+            "version": 1,
+            "content": paragraphs,
+        })
+    }
+}
+
+/// Standard-base64 encodes a byte slice (RFC 4648, `+`/`/` alphabet, padded).
+///
+/// This is a minimal implementation to avoid adding a `base64` crate
+/// dependency for the single Jira Basic-auth header.
+fn base64_standard(input: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[async_trait]
+impl IssueProvider for JiraProvider {
+    async fn fetch(&self, id: &str) -> Result<Issue, ProviderError> {
+        let key = self.resolve_key(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a jira issue key"))
+        })?;
+        self.fetch_by_key(&key).await
+    }
+
+    async fn create(&self, new: NewIssue) -> Result<Issue, ProviderError> {
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "project".to_string(),
+            serde_json::json!({ "key": self.project }),
+        );
+        fields.insert("summary".to_string(), serde_json::Value::String(new.title));
+        let issue_type = new
+            .properties
+            .get("issuetype")
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_ISSUE_TYPE.to_string());
+        fields.insert(
+            "issuetype".to_string(),
+            serde_json::json!({ "name": issue_type }),
+        );
+        if !new.labels.is_empty() {
+            fields.insert(
+                "labels".to_string(),
+                serde_json::to_value(&new.labels).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        if let Some(assignee) = new.assignee {
+            fields.insert(
+                "assignee".to_string(),
+                serde_json::json!({ "accountId": assignee }),
+            );
+        }
+        if let Some(description) = new.description {
+            fields.insert(
+                "description".to_string(),
+                Self::adf_description(&description),
+            );
+        }
+        if let Some(due) = new.due {
+            fields.insert(
+                "duedate".to_string(),
+                serde_json::Value::String(due.format("%Y-%m-%d").to_string()),
+            );
+        }
+
+        let body = serde_json::json!({ "fields": serde_json::Value::Object(fields) });
+        let url = format!("{}/issue", self.base_url);
+        let request = self.client.post(&url).json(&body);
+        let response = self.send(request, reqwest::StatusCode::CREATED).await?;
+        let created: CreatedIssue = response.json().await.map_err(ProviderError::from)?;
+        // Fetch the full issue so the returned Issue has all fields.
+        self.fetch_by_key(&created.key).await
+    }
+
+    async fn update(&self, id: &str, patch: IssuePatch) -> Result<Issue, ProviderError> {
+        let key = self.resolve_key(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a jira issue key"))
+        })?;
+
+        let mut fields = serde_json::Map::new();
+        if let Some(title) = patch.title {
+            fields.insert("summary".to_string(), serde_json::Value::String(title));
+        }
+        if let Some(labels) = patch.labels {
+            fields.insert(
+                "labels".to_string(),
+                serde_json::to_value(&labels).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        if let Some(due) = patch.due {
+            fields.insert(
+                "duedate".to_string(),
+                serde_json::Value::String(due.format("%Y-%m-%d").to_string()),
+            );
+        }
+        // Description updates are not exposed via IssuePatch today; prop.*
+        // overrides are emitted as field values where they look like Jira
+        // fields.
+        for (prop_key, prop_value) in &patch.properties {
+            fields.insert(
+                prop_key.clone(),
+                serde_json::Value::String(prop_value.clone()),
+            );
+        }
+
+        if !fields.is_empty() {
+            let body = serde_json::json!({ "fields": serde_json::Value::Object(fields) });
+            let url = format!("{}/issue/{key}", self.base_url);
+            let request = self.client.put(&url).json(&body);
+            // Jira returns 204 No Content for a plain update.
+            self.send(request, reqwest::StatusCode::NO_CONTENT).await?;
+        }
+
+        if let Some(assignee) = patch.assignee {
+            let account_id = if assignee.is_empty() {
+                // The documented unassign sentinel.
+                "-1".to_string()
+            } else {
+                assignee
+            };
+            let url = format!("{}/issue/{key}/assignee", self.base_url);
+            let body = serde_json::json!({ "accountId": account_id });
+            let request = self.client.put(&url).json(&body);
+            // Assignee endpoint returns 204 No Content.
+            self.send(request, reqwest::StatusCode::NO_CONTENT).await?;
+        }
+
+        // Fetch the updated issue so the returned Issue reflects all changes.
+        self.fetch_by_key(&key).await
+    }
+
+    async fn close(&self, id: &str, _reason: CloseReason) -> Result<Issue, ProviderError> {
+        let key = self.resolve_key(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a jira issue key"))
+        })?;
+
+        // Step 1: list available transitions.
+        let url = format!("{}/issue/{key}/transitions", self.base_url);
+        let request = self.client.get(&url);
+        let response = self.send(request, reqwest::StatusCode::OK).await?;
+        let transitions: TransitionsResponse =
+            response.json().await.map_err(ProviderError::from)?;
+
+        // Step 2: select a transition whose target statusCategory is "done".
+        let done = transitions
+            .transitions
+            .into_iter()
+            .find(|transition| transition.to.status_category.key == "done");
+        let transition = done.ok_or_else(|| {
+            ProviderError::Unsupported(format!("no 'done' transition available for {key}"))
+        })?;
+
+        // Step 3: perform the transition.
+        let url = format!("{}/issue/{key}/transitions", self.base_url);
+        let body = serde_json::json!({ "transition": { "id": transition.id } });
+        let request = self.client.post(&url).json(&body);
+        // Transition endpoint returns 204 No Content.
+        self.send(request, reqwest::StatusCode::NO_CONTENT).await?;
+
+        // Step 4: fetch the final issue to confirm it is Done.
+        self.fetch_by_key(&key).await
+    }
+
+    fn parse_ref(&self, s: &str) -> Option<String> {
+        self.resolve_key(s)
+    }
+
+    fn to_ref(&self, issue: &Issue) -> String {
+        format!("jira:{}", issue.identifier)
+    }
+}
+
+/// The minimal 201 response from `POST /rest/api/3/issue`.
+#[derive(Debug, Deserialize)]
+struct CreatedIssue {
+    #[serde(default)]
+    key: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::JiraConfig;
+    use chrono::NaiveDate;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::{body_partial_json, header, method, path};
+
+    fn config_at(server: &MockServer) -> JiraConfig {
+        JiraConfig {
+            server: "https://jira.example.test".to_string(),
+            project: "PROJ".to_string(),
+            email: Some("dev@example.com".to_string()),
+            token: Some("jira-secret".to_string()),
+            base_url: Some(format!("{}/rest/api/3", server.uri())),
+        }
+    }
+
+    fn provider_at(server: &MockServer) -> JiraProvider {
+        JiraProvider::new(&config_at(server)).expect("provider builds")
+    }
+
+    fn issue_bean(key: &str, status_category: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": "10001",
+            "key": key,
+            "self": format!("https://jira.example.test/rest/api/3/issue/10001"),
+            "fields": {
+                "summary": "Issue title",
+                "status": {
+                    "name": "To Do",
+                    "id": "10000",
+                    "statusCategory": {
+                        "key": status_category,
+                        "name": "To Do",
+                        "colorName": "blue-gray",
+                        "id": 2
+                    }
+                },
+                "labels": ["bug", "backend"],
+                "assignee": {
+                    "accountId": "5b10a2844c20165700ede21g",
+                    "displayName": "Mia Krystof",
+                    "emailAddress": "mia@example.com"
+                },
+                "issuetype": { "name": "Bug", "id": "10000" },
+                "project": { "key": "PROJ", "id": "10000", "name": "Project Name" },
+                "duedate": "2025-12-31",
+                "created": "2023-01-01T10:00:00.000+0000",
+                "updated": "2023-01-02T12:00:00.000+0000"
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn requests_use_basic_auth_and_rest_api_v3_paths() {
+        let server = MockServer::start().await;
+        let expected_auth = format!("Basic {}", base64_standard(b"dev@example.com:jira-secret"));
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .and(header("Authorization", expected_auth))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-456", "new")))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let issue = provider.fetch("jira:PROJ-456").await.unwrap();
+        assert_eq!(issue.id, "10001");
+        assert_eq!(issue.identifier, "PROJ-456");
+        assert_eq!(issue.title, "Issue title");
+        assert_eq!(issue.state, IssueState::Open);
+        assert_eq!(issue.labels, vec!["bug", "backend"]);
+        assert_eq!(issue.assignees, vec!["5b10a2844c20165700ede21g"]);
+        assert_eq!(
+            issue.url.as_deref(),
+            Some("https://jira.example.test/browse/PROJ-456")
+        );
+        assert_eq!(
+            issue.due,
+            Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_maps_indeterminate_to_in_progress_and_done_to_done() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-100"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-100", "indeterminate")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-200"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-200", "done")))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        assert_eq!(
+            provider.fetch("jira:PROJ-100").await.unwrap().state,
+            IssueState::InProgress
+        );
+        assert_eq!(
+            provider.fetch("jira:PROJ-200").await.unwrap().state,
+            IssueState::Done
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_falls_back_to_display_name_when_account_id_absent() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "id": "10002",
+            "key": "PROJ-7",
+            "fields": {
+                "summary": "No account id",
+                "status": { "statusCategory": { "key": "new" } },
+                "labels": [],
+                "assignee": { "displayName": "Mia Krystof" },
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let issue = provider.fetch("jira:PROJ-7").await.unwrap();
+        assert_eq!(issue.assignees, vec!["Mia Krystof"]);
+    }
+
+    #[tokio::test]
+    async fn missing_token_is_unauthorized_before_network_access() {
+        let server = MockServer::start().await;
+        let config = JiraConfig {
+            server: "https://jira.example.test".to_string(),
+            project: "PROJ".to_string(),
+            email: Some("dev@example.com".to_string()),
+            token: None,
+            base_url: Some(format!("{}/rest/api/3", server.uri())),
+        };
+        let saved_token = std::env::var("JIRA_API_TOKEN").ok();
+        let saved_token2 = std::env::var("JIRA_TOKEN").ok();
+        let saved_override = std::env::var(crate::config::TOKEN_OVERRIDE_ENV).ok();
+        unsafe {
+            std::env::remove_var("JIRA_API_TOKEN");
+            std::env::remove_var("JIRA_TOKEN");
+            std::env::remove_var(crate::config::TOKEN_OVERRIDE_ENV);
+        }
+        let result = JiraProvider::new(&config);
+        unsafe {
+            if let Some(token) = saved_token {
+                std::env::set_var("JIRA_API_TOKEN", token);
+            }
+            if let Some(token) = saved_token2 {
+                std::env::set_var("JIRA_TOKEN", token);
+            }
+            if let Some(token) = saved_override {
+                std::env::set_var(crate::config::TOKEN_OVERRIDE_ENV, token);
+            }
+        }
+        match result {
+            Err(ProviderError::Unauthorized) => {}
+            Ok(_) => panic!("expected Unauthorized when no token is available"),
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_email_is_unauthorized_before_network_access() {
+        let server = MockServer::start().await;
+        let config = JiraConfig {
+            server: "https://jira.example.test".to_string(),
+            project: "PROJ".to_string(),
+            email: None,
+            token: Some("jira-secret".to_string()),
+            base_url: Some(format!("{}/rest/api/3", server.uri())),
+        };
+        let result = JiraProvider::new(&config);
+        match result {
+            Err(ProviderError::Unauthorized) => {}
+            Ok(_) => panic!("expected Unauthorized when no email is configured"),
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+
+    fn offline_provider() -> JiraProvider {
+        let config = JiraConfig {
+            server: "https://jira.example.test".to_string(),
+            project: "PROJ".to_string(),
+            email: Some("dev@example.com".to_string()),
+            token: Some("jira-secret".to_string()),
+            base_url: Some("http://127.0.0.1:1/rest/api/3".to_string()),
+        };
+        JiraProvider::new(&config).expect("provider builds")
+    }
+
+    #[test]
+    fn parse_ref_accepts_qualified_form_for_configured_project() {
+        let provider = offline_provider();
+        assert_eq!(
+            provider.parse_ref("jira:PROJ-456"),
+            Some("PROJ-456".to_string())
+        );
+        assert_eq!(
+            provider.parse_ref("jira:PROJ-1"),
+            Some("PROJ-1".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_ref_accepts_shorthand_for_configured_project() {
+        let provider = offline_provider();
+        assert_eq!(provider.parse_ref("PROJ-456"), Some("PROJ-456".to_string()));
+        assert_eq!(provider.parse_ref("PROJ-1"), Some("PROJ-1".to_string()));
+    }
+
+    #[test]
+    fn parse_ref_rejects_disallowed_project() {
+        let provider = offline_provider();
+        assert_eq!(provider.parse_ref("jira:OTHER-456"), None);
+        assert_eq!(provider.parse_ref("OTHER-456"), None);
+    }
+
+    #[test]
+    fn parse_ref_rejects_malformed_keys() {
+        let provider = offline_provider();
+        assert_eq!(provider.parse_ref("jira:PROJ"), None);
+        assert_eq!(provider.parse_ref("jira:proj-456"), None);
+        assert_eq!(provider.parse_ref("jira:PROJ-abc"), None);
+        assert_eq!(provider.parse_ref("PROJ-"), None);
+        assert_eq!(provider.parse_ref(""), None);
+        assert_eq!(provider.parse_ref("jira:"), None);
+    }
+
+    #[test]
+    fn to_ref_formats_the_qualified_reference() {
+        let provider = offline_provider();
+        let issue = Issue::new("10001", "PROJ-456");
+        assert_eq!(provider.to_ref(&issue), "jira:PROJ-456");
+    }
+
+    #[tokio::test]
+    async fn create_posts_adf_description_and_mapped_fields() {
+        let server = MockServer::start().await;
+        let expected = serde_json::json!({
+            "fields": {
+                "project": { "key": "PROJ" },
+                "summary": "Issue title",
+                "issuetype": { "name": "Bug" },
+                "labels": ["bugfix", "backend"],
+                "assignee": { "accountId": "5b109f2e9729b51b54dc274d" },
+                "duedate": "2025-12-31",
+                "description": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [
+                        {
+                            "type": "paragraph",
+                            "content": [{ "type": "text", "text": "Issue description" }]
+                        }
+                    ]
+                }
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(expected))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "10045",
+                "key": "PROJ-124",
+                "self": "https://jira.example.test/rest/api/3/issue/10045"
+            })))
+            .mount(&server)
+            .await;
+        // The create fetches the full issue after creation.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-124"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-124", "new")))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let new = NewIssue {
+            title: "Issue title".to_string(),
+            description: Some("Issue description".to_string()),
+            labels: vec!["bugfix".to_string(), "backend".to_string()],
+            assignee: Some("5b109f2e9729b51b54dc274d".to_string()),
+            due: Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()),
+            properties: {
+                let mut props = std::collections::BTreeMap::new();
+                props.insert("issuetype".to_string(), "Bug".to_string());
+                props
+            },
+        };
+        let created = provider.create(new).await.unwrap();
+        assert_eq!(created.identifier, "PROJ-124");
+        assert_eq!(created.title, "Issue title");
+        assert_eq!(created.state, IssueState::Open);
+    }
+
+    #[tokio::test]
+    async fn create_uses_default_issue_type_when_unspecified() {
+        let server = MockServer::start().await;
+        let expected = serde_json::json!({
+            "fields": {
+                "project": { "key": "PROJ" },
+                "issuetype": { "name": "Task" },
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(expected))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "10046",
+                "key": "PROJ-125",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-125"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-125", "new")))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let created = provider
+            .create(NewIssue::from_title("Just a title"))
+            .await
+            .unwrap();
+        assert_eq!(created.identifier, "PROJ-125");
+    }
+
+    #[tokio::test]
+    async fn update_puts_fields_and_assignee_through_separate_endpoints() {
+        let server = MockServer::start().await;
+        let fields_body = serde_json::json!({
+            "fields": {
+                "summary": "Updated title",
+                "labels": ["bug", "urgent"]
+            }
+        });
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .and(body_partial_json(fields_body))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let assignee_body = serde_json::json!({ "accountId": "5b109f2e9729b51b54dc274d" });
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-456/assignee"))
+            .and(body_partial_json(assignee_body))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        // Final fetch after update.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-456", "indeterminate")),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let patch = IssuePatch {
+            title: Some("Updated title".to_string()),
+            labels: Some(vec!["bug".to_string(), "urgent".to_string()]),
+            assignee: Some("5b109f2e9729b51b54dc274d".to_string()),
+            ..IssuePatch::default()
+        };
+        let updated = provider.update("jira:PROJ-456", patch).await.unwrap();
+        assert_eq!(updated.title, "Issue title");
+        assert_eq!(updated.state, IssueState::InProgress);
+    }
+
+    #[tokio::test]
+    async fn update_clears_assignee_with_negative_one_sentinel() {
+        let server = MockServer::start().await;
+        let assignee_body = serde_json::json!({ "accountId": "-1" });
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-456/assignee"))
+            .and(body_partial_json(assignee_body))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-456", "new")))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let patch = IssuePatch {
+            assignee: Some(String::new()),
+            ..IssuePatch::default()
+        };
+        provider.update("PROJ-456", patch).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_selects_done_transition_and_posts_it() {
+        let server = MockServer::start().await;
+        // Step 1: list transitions.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456/transitions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "transitions": [
+                    {
+                        "id": "11",
+                        "name": "To Do",
+                        "to": { "id": "10000", "name": "To Do", "statusCategory": { "key": "new", "id": 2 } },
+                        "hasScreen": false
+                    },
+                    {
+                        "id": "21",
+                        "name": "In Progress",
+                        "to": { "id": "10001", "name": "In Progress", "statusCategory": { "key": "indeterminate", "id": 4 } },
+                        "hasScreen": true
+                    },
+                    {
+                        "id": "31",
+                        "name": "Done",
+                        "to": { "id": "10002", "name": "Done", "statusCategory": { "key": "done", "id": 3 } },
+                        "hasScreen": true
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        // Step 2: perform the transition with the done transition id.
+        let close_body = serde_json::json!({ "transition": { "id": "31" } });
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-456/transitions"))
+            .and(body_partial_json(close_body))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        // Step 3: final fetch confirms Done.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-456", "done")))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let closed = provider
+            .close("jira:PROJ-456", CloseReason::Completed)
+            .await
+            .unwrap();
+        assert_eq!(closed.state, IssueState::Done);
+    }
+
+    #[tokio::test]
+    async fn close_returns_unsupported_when_no_done_transition() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456/transitions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "transitions": [
+                    {
+                        "id": "11",
+                        "name": "To Do",
+                        "to": { "statusCategory": { "key": "new" } }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let error = provider
+            .close("jira:PROJ-456", CloseReason::Completed)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ProviderError::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn not_found_maps_to_not_found() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-404"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "errorMessages": ["Issue Does Not Exist"],
+                "errors": {},
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let error = provider.fetch("jira:PROJ-404").await.unwrap_err();
+        assert!(matches!(error, ProviderError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_maps_to_unauthorized() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "errorMessages": ["Unauthorized"],
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let error = provider.fetch("jira:PROJ-456").await.unwrap_err();
+        assert!(matches!(error, ProviderError::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn forbidden_maps_to_forbidden() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let error = provider.fetch("jira:PROJ-456").await.unwrap_err();
+        assert!(matches!(error, ProviderError::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_maps_to_rate_limited_with_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "45")
+                    .set_body_json(serde_json::json!({
+                        "errorMessages": ["Too many requests"],
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let error = provider.fetch("jira:PROJ-456").await.unwrap_err();
+        match error {
+            ProviderError::RateLimited { retry_after } => assert_eq!(retry_after, Some(45)),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn server_error_maps_to_network() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server);
+        let error = provider.fetch("jira:PROJ-456").await.unwrap_err();
+        assert!(matches!(error, ProviderError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn transport_failure_maps_to_network() {
+        let config = JiraConfig {
+            server: "https://jira.example.test".to_string(),
+            project: "PROJ".to_string(),
+            email: Some("dev@example.com".to_string()),
+            token: Some("jira-secret".to_string()),
+            base_url: Some("http://127.0.0.1:1/rest/api/3".to_string()),
+        };
+        let provider = JiraProvider::new(&config).expect("provider builds");
+        let error = provider.fetch("jira:PROJ-456").await.unwrap_err();
+        assert!(matches!(error, ProviderError::Network(_)));
+    }
+
+    #[test]
+    fn base64_encodes_known_vectors() {
+        assert_eq!(base64_standard(b""), "");
+        assert_eq!(base64_standard(b"f"), "Zg==");
+        assert_eq!(base64_standard(b"fo"), "Zm8=");
+        assert_eq!(base64_standard(b"foo"), "Zm9v");
+        assert_eq!(
+            base64_standard(b"dev@example.com:jira-secret"),
+            "ZGV2QGV4YW1wbGUuY29tOmppcmEtc2VjcmV0"
+        );
+    }
+
+    #[test]
+    fn adf_description_wraps_each_line_in_a_paragraph() {
+        let adf = JiraProvider::adf_description("line one\nline two");
+        assert_eq!(adf["type"], "doc");
+        assert_eq!(adf["version"], 1);
+        let content = adf["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "paragraph");
+        assert_eq!(content[0]["content"][0]["text"], "line one");
+        assert_eq!(content[1]["content"][0]["text"], "line two");
+    }
+}

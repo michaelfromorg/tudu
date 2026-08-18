@@ -14,6 +14,8 @@
 //! environment variables, the override variable, and the on-disk cache.
 
 pub mod github;
+pub mod gitlab;
+pub mod jira;
 pub mod mock;
 pub mod notion;
 pub mod registry;
@@ -21,6 +23,8 @@ pub mod tokens;
 pub mod types;
 
 pub use github::GithubProvider;
+pub use gitlab::GitlabProvider;
+pub use jira::JiraProvider;
 pub use mock::{MockCall, MockProvider};
 pub use notion::NotionProvider;
 pub use registry::{ProviderEntry, ProviderRegistry, Route};
