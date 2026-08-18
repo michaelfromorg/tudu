@@ -18,8 +18,11 @@ pub mod error;
 pub mod output;
 pub mod parser;
 pub mod providers;
+pub mod reconciler;
 pub mod scanner;
 pub mod state;
+pub mod sync;
+pub mod writer;
 
 pub use anchor::{Anchor, DEFAULT_CONTEXT_LINES, DEFAULT_NEARBY_RADIUS, Relocation};
 pub use cli::{Args, Command, ScanArgs};

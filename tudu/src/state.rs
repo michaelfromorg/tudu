@@ -115,6 +115,11 @@ impl StateFile {
             .find(|entry| entry.file == file && entry.reference == reference)
     }
 
+    /// Looks up the persisted entry for `reference` in any file.
+    pub fn find_by_ref(&self, reference: &str) -> Option<&TodoEntry> {
+        self.todos.iter().find(|entry| entry.reference == reference)
+    }
+
     /// Inserts or replaces the entry for `(file, ref)`.
     pub fn upsert(&mut self, entry: TodoEntry) {
         if let Some(existing) = self

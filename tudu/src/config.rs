@@ -220,6 +220,27 @@ impl_string_enum!(
     }
 );
 
+/// What to do with a TODO whose issue was closed while the comment is still
+/// in the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClosedIssueAction {
+    /// Insert a `closed` annotation into the TODO, leaving the line in place.
+    #[default]
+    Annotate,
+    /// Remove the TODO line from the code.
+    Remove,
+}
+
+impl_string_enum!(
+    ClosedIssueAction,
+    label = "sync.closed_issue_action",
+    expected = "'annotate' or 'remove'",
+    {
+        Annotate => "annotate",
+        Remove => "remove",
+    }
+);
+
 /// How provider credentials are obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuthType {
@@ -327,6 +348,8 @@ pub struct SyncConfig {
     pub close_on_todo_delete: CloseOnTodoDelete,
     /// Where TODO text updates come from.
     pub update_from: UpdateFrom,
+    /// What to do with a TODO whose issue is closed (annotate or remove).
+    pub closed_issue_action: ClosedIssueAction,
     /// Directory that generated `.diff` patches are written to.
     pub patch_dir: PathBuf,
     /// Location of the incremental state file.
@@ -342,6 +365,7 @@ impl Default for SyncConfig {
             create_on_missing: false,
             close_on_todo_delete: CloseOnTodoDelete::default(),
             update_from: UpdateFrom::default(),
+            closed_issue_action: ClosedIssueAction::default(),
             patch_dir: PathBuf::from(".tudu/patches"),
             state_file: PathBuf::from(".tudu/state.json"),
             anchor_context_lines: 3,
