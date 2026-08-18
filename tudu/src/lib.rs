@@ -11,6 +11,7 @@
 //! [`config`] parses `.tudu.yaml`, [`error`] defines the shared [`TuduError`],
 //! and [`cli`] wires everything together for the binary.
 
+pub mod anchor;
 pub mod cli;
 pub mod config;
 pub mod error;
@@ -18,7 +19,9 @@ pub mod output;
 pub mod parser;
 pub mod providers;
 pub mod scanner;
+pub mod state;
 
+pub use anchor::{Anchor, DEFAULT_CONTEXT_LINES, DEFAULT_NEARBY_RADIUS, Relocation};
 pub use cli::{Args, Command, ScanArgs};
 pub use config::Config;
 pub use error::{Result, TuduError};
@@ -28,3 +31,4 @@ pub use providers::{
     JiraProvider, LinearProvider, MockProvider, NewIssue, NotionProvider, ProviderEntry,
     ProviderError, ProviderRegistry, Route, TokenCache,
 };
+pub use state::{AnchorEntry, IncrementalPlan, STATE_VERSION, StateFile, TodoEntry};
