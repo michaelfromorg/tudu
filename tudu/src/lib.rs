@@ -25,6 +25,6 @@ pub use error::{Result, TuduError};
 pub use parser::{TodoAttributeValue, TodoItem, TodoMarker, TodoReference};
 pub use providers::{
     CloseReason, GithubProvider, GitlabProvider, Issue, IssuePatch, IssueProvider, IssueState,
-    JiraProvider, MockProvider, NewIssue, NotionProvider, ProviderEntry, ProviderError,
-    ProviderRegistry, Route, TokenCache,
+    JiraProvider, LinearProvider, MockProvider, NewIssue, NotionProvider, ProviderEntry,
+    ProviderError, ProviderRegistry, Route, TokenCache,
 };

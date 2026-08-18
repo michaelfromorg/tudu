@@ -10,8 +10,8 @@ use crate::error::TuduError;
 use crate::output::{self, ValidationEntry, ValidationKind};
 use crate::parser::TodoItem;
 use crate::providers::{
-    GithubProvider, GitlabProvider, JiraProvider, NotionProvider, ProviderEntry, ProviderRegistry,
-    Route,
+    GithubProvider, GitlabProvider, JiraProvider, LinearProvider, NotionProvider, ProviderEntry,
+    ProviderRegistry, Route,
 };
 use crate::scanner;
 
@@ -324,12 +324,14 @@ fn build_validation_registry(
                 );
                 registry.push(entry);
             }
-            other => {
-                tracing::debug!(
-                    provider = name,
-                    kind = other.kind().as_str(),
-                    "validation not implemented for provider kind yet"
+            ProviderConfig::Linear(linear) => {
+                let provider = LinearProvider::new(linear)?;
+                let entry = ProviderEntry::new(
+                    name.clone(),
+                    ProviderKind::Linear,
+                    std::sync::Arc::new(provider),
                 );
+                registry.push(entry);
             }
         }
     }
