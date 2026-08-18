@@ -39,8 +39,22 @@ pub struct Args {
 
 impl Args {
     /// The directory used to look up the default configuration file.
+    ///
+    /// Without `--basepath` the scanned path decides: a directory is its own
+    /// base and a file uses the directory holding it, so `tudu <dir>` picks up
+    /// `<dir>/.tudu.yaml` instead of a configuration file from wherever the
+    /// command happened to be started.
     pub fn basepath(&self) -> &Path {
-        self.basepath.as_deref().unwrap_or_else(|| Path::new("."))
+        if let Some(basepath) = self.basepath.as_deref() {
+            return basepath;
+        }
+        if self.path.is_dir() {
+            return &self.path;
+        }
+        match self.path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        }
     }
 }
 
@@ -52,7 +66,15 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
     let format = resolve_format(args, &config)?;
     let verbose = resolve_verbose(args, &config);
 
-    let todos = scanner::scan_path(&args.path)
+    let options = scanner::ScanOptions::from_config(&config.scan);
+    tracing::debug!(
+        ignore = ?options.ignore,
+        include = ?options.include,
+        case_insensitive = options.case_insensitive,
+        "scan options"
+    );
+
+    let todos = scanner::scan_path_with(&args.path, &options)
         .with_context(|| format!("failed to scan '{}'", args.path.display()))?;
 
     let report = output::render_report(&todos, format, verbose)?;

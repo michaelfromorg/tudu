@@ -196,6 +196,28 @@ impl Language {
     pub fn has_filename(&self, filename: &str) -> bool {
         self.filenames.contains(&filename)
     }
+
+    /// Whether `extension` selects this language under the given case policy.
+    pub fn matches_extension(&self, extension: &str, case_insensitive: bool) -> bool {
+        if case_insensitive {
+            self.extensions
+                .iter()
+                .any(|registered| registered.eq_ignore_ascii_case(extension))
+        } else {
+            self.has_extension(extension)
+        }
+    }
+
+    /// Whether `filename` selects this language under the given case policy.
+    pub fn matches_filename(&self, filename: &str, case_insensitive: bool) -> bool {
+        if case_insensitive {
+            self.filenames
+                .iter()
+                .any(|registered| registered.eq_ignore_ascii_case(filename))
+        } else {
+            self.has_filename(filename)
+        }
+    }
 }
 
 const SLASH_LINE: &[&str] = &["//"];
@@ -738,7 +760,12 @@ impl CommentSyntax {
 
     /// The syntax for a path, or `None` when no language claims it.
     pub fn for_path(path: &Path) -> Option<Self> {
-        let languages = languages_for_path(path);
+        Self::for_path_with_case(path, false)
+    }
+
+    /// The syntax for a path under the given extension case policy.
+    pub fn for_path_with_case(path: &Path, case_insensitive: bool) -> Option<Self> {
+        let languages = languages_for_path_with_case(path, case_insensitive);
         if languages.is_empty() {
             return None;
         }
@@ -799,10 +826,21 @@ pub fn language_for_filename(filename: &str) -> Option<&'static Language> {
 
 /// Every language registered for a path, by file name and then by extension.
 pub fn languages_for_path(path: &Path) -> Vec<&'static Language> {
+    languages_for_path_with_case(path, false)
+}
+
+/// Every language registered for a path under the given case policy.
+///
+/// With `case_insensitive` set, `main.RS` is read as Rust and `makefile` as a
+/// Makefile; otherwise only the registered spelling is recognized, which is
+/// what `scan.match_case_insensitive: false` asks for. A file name or extension
+/// that is not valid UTF-8 selects no language, so such a file is skipped
+/// instead of guessed at.
+pub fn languages_for_path_with_case(path: &Path, case_insensitive: bool) -> Vec<&'static Language> {
     if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
         let by_name: Vec<&'static Language> = LANGUAGES
             .iter()
-            .filter(|language| language.has_filename(filename))
+            .filter(|language| language.matches_filename(filename, case_insensitive))
             .collect();
         if !by_name.is_empty() {
             return by_name;
@@ -811,7 +849,12 @@ pub fn languages_for_path(path: &Path) -> Vec<&'static Language> {
 
     path.extension()
         .and_then(|extension| extension.to_str())
-        .map(languages_for_extension)
+        .map(|extension| {
+            LANGUAGES
+                .iter()
+                .filter(|language| language.matches_extension(extension, case_insensitive))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -823,6 +866,11 @@ pub fn language_for_path(path: &Path) -> Option<&'static Language> {
 /// Whether `path` is written in a language `tudu` can scan.
 pub fn is_supported_path(path: &Path) -> bool {
     !languages_for_path(path).is_empty()
+}
+
+/// Whether `path` is scannable under the given case policy.
+pub fn is_supported_path_with_case(path: &Path, case_insensitive: bool) -> bool {
+    !languages_for_path_with_case(path, case_insensitive).is_empty()
 }
 
 #[cfg(test)]
