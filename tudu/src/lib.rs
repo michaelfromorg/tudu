@@ -24,6 +24,6 @@ pub use config::Config;
 pub use error::{Result, TuduError};
 pub use parser::{TodoAttributeValue, TodoItem, TodoMarker, TodoReference};
 pub use providers::{
-    CloseReason, Issue, IssuePatch, IssueProvider, IssueState, MockProvider, NewIssue,
-    ProviderEntry, ProviderError, ProviderRegistry, Route, TokenCache,
+    CloseReason, GithubProvider, Issue, IssuePatch, IssueProvider, IssueState, MockProvider,
+    NewIssue, NotionProvider, ProviderEntry, ProviderError, ProviderRegistry, Route, TokenCache,
 };

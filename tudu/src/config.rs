@@ -405,6 +405,11 @@ pub struct NotionDatabaseConfig {
     /// Property holding the assignee.
     #[serde(default)]
     pub assignee_property: Option<String>,
+    /// How the assignee property is represented: `"people"` (a Notion People
+    /// property, the default) or `"rich_text"` (a Text property holding a
+    /// login/name string).
+    #[serde(default)]
+    pub assignee_property_type: Option<String>,
     /// Property holding the due date.
     #[serde(default)]
     pub due_property: Option<String>,
@@ -434,6 +439,21 @@ impl NotionDatabaseConfig {
         self.done_statuses
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(status))
+    }
+
+    /// Whether the assignee property is a Notion People property (`true`,
+    /// the default) or a Text/rich_text property (`false`).
+    ///
+    /// `assignee_property_type` values `"rich_text"` or `"text"` select the
+    /// text representation; any other value (including `None`) selects People.
+    pub fn assignee_is_people(&self) -> bool {
+        !matches!(
+            self.assignee_property_type
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("rich_text") | Some("text")
+        )
     }
 }
 
@@ -479,6 +499,7 @@ impl NotionConfig {
                     status_property: None,
                     labels_property: None,
                     assignee_property: None,
+                    assignee_property_type: None,
                     due_property: None,
                     priority_property: None,
                     done_statuses: default_done_statuses(),

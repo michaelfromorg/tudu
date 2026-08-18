@@ -9,7 +9,7 @@ use crate::config::{Config, DEFAULT_CONFIG_FILE, OutputFormat, ProviderConfig, P
 use crate::error::TuduError;
 use crate::output::{self, ValidationEntry, ValidationKind};
 use crate::parser::TodoItem;
-use crate::providers::{NotionProvider, ProviderEntry, ProviderRegistry, Route};
+use crate::providers::{GithubProvider, NotionProvider, ProviderEntry, ProviderRegistry, Route};
 use crate::scanner;
 
 /// Keep TODO comments in sync with your issue tracker.
@@ -267,9 +267,10 @@ async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<
 
 /// Builds a validation registry from the configuration.
 ///
-/// Only providers that can be instantiated today (Notion) are included; other
-/// kinds are added by their own features. Returns an error when a provider's
-/// configuration is present but cannot be built (missing token, bad database).
+/// Providers that can be instantiated today (Notion and GitHub) are included;
+/// other kinds are added by their own features. Returns an error when a
+/// provider's configuration is present but cannot be built (missing token,
+/// bad database).
 fn build_validation_registry(
     config: &Config,
 ) -> Result<ProviderRegistry, crate::providers::ProviderError> {
@@ -291,6 +292,15 @@ fn build_validation_registry(
                 for prefix in prefixes {
                     entry = entry.with_prefix(prefix);
                 }
+                registry.push(entry);
+            }
+            ProviderConfig::Github(github) => {
+                let provider = GithubProvider::new(github)?;
+                let entry = ProviderEntry::new(
+                    name.clone(),
+                    ProviderKind::Github,
+                    std::sync::Arc::new(provider),
+                );
                 registry.push(entry);
             }
             other => {
