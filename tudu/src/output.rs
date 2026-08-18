@@ -13,10 +13,14 @@ use serde_json::{Value, json};
 
 use crate::config::OutputFormat;
 use crate::error::Result;
-use crate::parser::{TodoAttributeValue, TodoItem, TodoReference};
+use crate::parser::{TodoAttributeValue, TodoItem, TodoProblem, TodoReference};
 
 /// Separator printed between files in standard output.
 const FILE_SEPARATOR: &str = "==========================";
+
+/// The problem type reported for a TODO the parser could not read, as named by
+/// the PRD in both output formats.
+const MALFORMED: &str = "Malformed TODO";
 
 /// A single TODO in JSON output.
 #[derive(Debug, Serialize)]
@@ -27,6 +31,17 @@ struct TodoRecord {
     content: String,
     reference: Value,
     attributes: BTreeMap<String, Value>,
+}
+
+/// A malformed TODO in JSON output, in the shape the PRD documents.
+#[derive(Debug, Serialize)]
+struct ProblemRecord {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    filename: String,
+    line: usize,
+    content: String,
+    message: String,
 }
 
 /// Renders scan results in the requested format.
@@ -75,15 +90,56 @@ pub fn render_standard(todos: &[TodoItem], verbose: bool) -> String {
         todos.len(),
         by_file.len()
     ));
+    out.push_str(&render_problems(todos));
     out
 }
 
-/// Renders the machine-readable report: a JSON array of TODO records.
+/// Renders the malformed TODOs of a scan, in the format the PRD documents:
+/// an `ERROR:` heading followed by `<file>:<line>: <content>: <message>`.
+///
+/// Returns an empty string when nothing is malformed.
+pub fn render_problems(todos: &[TodoItem]) -> String {
+    let mut out = String::new();
+    for (todo, problem) in problems(todos) {
+        out.push_str(&format!(
+            "\nERROR: {MALFORMED}\n{}:{}: {}: {}\n",
+            todo.file_path.display(),
+            todo.line_number,
+            todo.line_content,
+            problem.message()
+        ));
+    }
+    out
+}
+
+/// Renders the machine-readable report: a JSON array of records, malformed
+/// TODOs first.
 pub fn render_json(todos: &[TodoItem]) -> Result<String> {
-    let records: Vec<TodoRecord> = todos.iter().map(to_record).collect();
+    let mut records: Vec<Value> = Vec::new();
+    for (todo, problem) in problems(todos) {
+        records.push(serde_json::to_value(ProblemRecord {
+            kind: MALFORMED,
+            filename: todo.file_path.display().to_string(),
+            line: todo.line_number,
+            content: todo.line_content.clone(),
+            message: problem.message(),
+        })?);
+    }
+    for todo in todos {
+        records.push(serde_json::to_value(to_record(todo))?);
+    }
+
     let mut json = serde_json::to_string_pretty(&records)?;
     json.push('\n');
     Ok(json)
+}
+
+/// Every problem of a scan, paired with the TODO it belongs to.
+fn problems(todos: &[TodoItem]) -> Vec<(&TodoItem, &TodoProblem)> {
+    todos
+        .iter()
+        .flat_map(|todo| todo.problems.iter().map(move |problem| (todo, problem)))
+        .collect()
 }
 
 fn group_by_file(todos: &[TodoItem]) -> BTreeMap<&PathBuf, Vec<&TodoItem>> {
@@ -246,6 +302,52 @@ mod tests {
 
         let standard = render_standard(std::slice::from_ref(&todo), true);
         assert!(standard.contains("Will create: Some(\"Ship it\")"));
+    }
+
+    /// VAL-PARSE-129: `ERROR: Malformed TODO` followed by
+    /// `<file>:<line>: <content>: <message>`.
+    #[test]
+    fn standard_output_reports_malformed_todos() {
+        let todos = vec![parse_todo(
+            Path::new("src/main.ts"),
+            17,
+            "// TODO(): missing ref",
+        )];
+        let report = render_standard(&todos, false);
+        assert!(
+            report.contains(
+                "ERROR: Malformed TODO\nsrc/main.ts:17: // TODO(): missing ref: missing ref; expected TODO(<ref>):\n"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn well_formed_scans_report_no_errors() {
+        assert!(!render_standard(&sample_todos(), false).contains("ERROR"));
+        assert!(render_problems(&sample_todos()).is_empty());
+    }
+
+    /// VAL-PARSE-129: the JSON record of a malformed TODO carries `type`,
+    /// `filename`, `line` and `message`.
+    #[test]
+    fn json_output_reports_malformed_todos_first() {
+        let mut todos = vec![parse_todo(
+            Path::new("src/main.ts"),
+            17,
+            "// TODO(): missing ref",
+        )];
+        todos.extend(sample_todos());
+
+        let parsed: Value =
+            serde_json::from_str(&render_json(&todos).expect("json renders")).expect("valid JSON");
+        let records = parsed.as_array().expect("array");
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0]["type"], "Malformed TODO");
+        assert_eq!(records[0]["filename"], "src/main.ts");
+        assert_eq!(records[0]["line"], 17);
+        assert_eq!(records[0]["message"], "missing ref; expected TODO(<ref>):");
+        assert_eq!(records[1]["file"], "src/main.ts");
     }
 
     #[test]

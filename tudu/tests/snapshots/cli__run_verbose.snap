@@ -146,3 +146,6 @@ Found 37 TODOs:
 ==========================
 
 Total: 37 TODOs across 4 file(s)
+
+ERROR: Malformed TODO
+tests/fixtures/repo/main.js:22: // TODO(): empty parentheses should be untracked: missing ref; expected TODO(<ref>):

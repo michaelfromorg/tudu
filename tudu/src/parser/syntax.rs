@@ -177,31 +177,45 @@ fn top_level_comma(text: &str) -> Option<usize> {
 }
 
 /// The outcome of looking for a delimiter at the top level of a reference.
-enum TopLevel {
-    /// The delimiter sits at this byte offset.
-    Found(usize),
-    /// The delimiter does not appear at the top level.
-    Absent,
-    /// A quote was opened and never closed, so the scan proved nothing.
-    OpenQuote,
+struct TopLevel {
+    /// The byte offsets the delimiter was found at, in reading order.
+    offsets: Vec<usize>,
+    /// Whether a quote was opened and never closed, so the scan proved nothing.
+    open_quote: bool,
 }
 
 /// The offset of the first `needle` that is neither nested in parentheses nor
 /// inside a quoted value.
+///
+/// The scan stops at that offset, so a stray apostrophe in the comment text
+/// behind it cannot change the answer.
 fn top_level(text: &str, needle: char) -> Option<usize> {
-    match scan_top_level(text, needle, true) {
-        TopLevel::Found(offset) => Some(offset),
-        TopLevel::Absent => None,
-        // An unterminated quote is an apostrophe in prose (`note=it's fine`)
-        // rather than a delimiter, so the text is read again as unquoted.
-        TopLevel::OpenQuote => match scan_top_level(text, needle, false) {
-            TopLevel::Found(offset) => Some(offset),
-            _ => None,
-        },
-    }
+    scan(text, needle, true).first().copied()
 }
 
-fn scan_top_level(text: &str, needle: char, respect_quotes: bool) -> TopLevel {
+/// Every offset of `needle` that is neither nested in parentheses nor inside a
+/// quoted value.
+///
+/// Shared with [`super::attributes`] so that the reference/attribute split and
+/// the attribute list use the same notion of "top level".
+pub(super) fn top_level_offsets(text: &str, needle: char) -> Vec<usize> {
+    scan(text, needle, false)
+}
+
+/// Runs the top-level scan, retrying without quote handling when a quote was
+/// left open.
+fn scan(text: &str, needle: char, first_only: bool) -> Vec<usize> {
+    let quoted = scan_top_level(text, needle, true, first_only);
+    if !quoted.open_quote || !quoted.offsets.is_empty() {
+        return quoted.offsets;
+    }
+    // An unterminated quote is an apostrophe in prose (`note=it's fine`) rather
+    // than a delimiter, so the text is read again as unquoted.
+    scan_top_level(text, needle, false, first_only).offsets
+}
+
+fn scan_top_level(text: &str, needle: char, respect_quotes: bool, first_only: bool) -> TopLevel {
+    let mut offsets = Vec::new();
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
 
@@ -214,7 +228,14 @@ fn scan_top_level(text: &str, needle: char, respect_quotes: bool) -> TopLevel {
         }
 
         if character == needle && depth == 0 {
-            return TopLevel::Found(offset);
+            offsets.push(offset);
+            if first_only {
+                return TopLevel {
+                    offsets,
+                    open_quote: false,
+                };
+            }
+            continue;
         }
 
         match character {
@@ -225,10 +246,9 @@ fn scan_top_level(text: &str, needle: char, respect_quotes: bool) -> TopLevel {
         }
     }
 
-    if quote.is_some() {
-        TopLevel::OpenQuote
-    } else {
-        TopLevel::Absent
+    TopLevel {
+        offsets,
+        open_quote: quote.is_some(),
     }
 }
 

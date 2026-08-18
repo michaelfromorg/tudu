@@ -1,6 +1,7 @@
 //! Core types produced by the TODO parser.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 
 /// Options that change how a TODO comment is parsed.
@@ -60,6 +61,63 @@ pub enum TodoAttributeValue {
     List(Vec<String>),
 }
 
+/// Something wrong with the syntax of a TODO comment.
+///
+/// A problem never stops a scan: the TODO is still reported with whatever could
+/// be read from it, and the problem is rendered next to it so the author can fix
+/// the comment. Constructs the grammar simply does not claim — `TODO(alice)`,
+/// `TODO(not-an-id)`, reversed parentheses — are untracked TODOs rather than
+/// problems.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TodoProblem {
+    /// `TODO():` — parentheses that name no issue.
+    MissingReference,
+    /// `TODO(TASK-1:` — an opening parenthesis that is never closed.
+    UnclosedParenthesis,
+    /// `TODO(TASK-1, =value):` — an attribute with a value but no name.
+    AttributeWithoutKey {
+        /// The value that was written without a key.
+        value: String,
+    },
+    /// `TODO(TASK-1, assignee=):` — an attribute with a name but no value.
+    AttributeWithoutValue {
+        /// The name of the attribute whose value is missing.
+        key: String,
+    },
+    /// `TODO(TASK-1, status="In Progress):` — a quote that is never closed.
+    UnterminatedQuote {
+        /// The name of the attribute holding the unterminated value.
+        key: String,
+    },
+}
+
+impl TodoProblem {
+    /// What is wrong and what was expected instead.
+    pub fn message(&self) -> String {
+        match self {
+            Self::MissingReference => "missing ref; expected TODO(<ref>):".to_string(),
+            Self::UnclosedParenthesis => {
+                "missing closing parenthesis; expected TODO(<ref>):".to_string()
+            }
+            Self::AttributeWithoutKey { value } => {
+                format!("attribute '={value}' has no name; expected <key>={value}")
+            }
+            Self::AttributeWithoutValue { key } => {
+                format!("attribute '{key}=' has no value; expected {key}=<value>")
+            }
+            Self::UnterminatedQuote { key } => {
+                format!("attribute '{key}' has an unterminated quote; expected {key}=\"<value>\"")
+            }
+        }
+    }
+}
+
+impl fmt::Display for TodoProblem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message())
+    }
+}
+
 /// A TODO comment found in a source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TodoItem {
@@ -87,6 +145,8 @@ pub struct TodoItem {
     pub reference: Option<TodoReference>,
     /// Parsed attributes, when the TODO declares any.
     pub attributes: Option<HashMap<String, TodoAttributeValue>>,
+    /// Everything the parser found wrong with the comment, in reading order.
+    pub problems: Vec<TodoProblem>,
 }
 
 impl TodoItem {
@@ -106,5 +166,10 @@ impl TodoItem {
     /// Whether the TODO sits inside a comment that spans several lines.
     pub fn spans_multiple_lines(&self) -> bool {
         self.comment_end_line > self.comment_start_line
+    }
+
+    /// Whether the comment has syntax the parser could not make sense of.
+    pub fn is_malformed(&self) -> bool {
+        !self.problems.is_empty()
     }
 }

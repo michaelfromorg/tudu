@@ -11,13 +11,18 @@ pub mod types;
 
 use std::path::Path;
 
-pub use attributes::{attributes_of, parse_attributes_from_string, parse_todo_attributes};
+pub use attributes::{
+    ParsedAttributes, attributes_of, parse_attributes, parse_attributes_from_string,
+    parse_todo_attributes,
+};
 pub use reference::{
     is_valid_id, is_valid_id_with, parse_reference, parse_todo_reference,
     parse_todo_reference_with, reference_of,
 };
 pub use syntax::{TodoSyntax, find_todo};
-pub use types::{ParseOptions, TodoAttributeValue, TodoItem, TodoMarker, TodoReference};
+pub use types::{
+    ParseOptions, TodoAttributeValue, TodoItem, TodoMarker, TodoProblem, TodoReference,
+};
 
 /// Parses a single TODO line into a [`TodoItem`] with the default options.
 pub fn parse_todo(file_path: &Path, line_number: usize, line: &str) -> TodoItem {
@@ -37,6 +42,11 @@ pub fn parse_todo_with(
     options: &ParseOptions,
 ) -> TodoItem {
     let syntax = find_todo(line);
+    let attributes = syntax.as_ref().and_then(attributes_of);
+    let problems = syntax
+        .as_ref()
+        .map(|syntax| problems_of(syntax, attributes.as_ref()))
+        .unwrap_or_default();
 
     TodoItem {
         file_path: file_path.to_path_buf(),
@@ -54,8 +64,30 @@ pub fn parse_todo_with(
         comment_start_line: line_number,
         comment_end_line: line_number,
         reference: syntax.as_ref().map(|syntax| reference_of(syntax, options)),
-        attributes: syntax.as_ref().and_then(attributes_of),
+        attributes: attributes.map(|attributes| attributes.values),
+        problems,
     }
+}
+
+/// Collects everything malformed about a TODO comment.
+///
+/// Only syntax the grammar claims and then fails to complete is a problem:
+/// `TODO(alice)` and `TODO(not-an-id)` name no issue but are perfectly valid
+/// untracked TODOs, whereas `TODO()` promises a reference and supplies none.
+fn problems_of(syntax: &TodoSyntax<'_>, attributes: Option<&ParsedAttributes>) -> Vec<TodoProblem> {
+    let mut problems = Vec::new();
+
+    if syntax.unclosed {
+        problems.push(TodoProblem::UnclosedParenthesis);
+    }
+    if syntax.reference().is_some_and(str::is_empty) {
+        problems.push(TodoProblem::MissingReference);
+    }
+    if let Some(attributes) = attributes {
+        problems.extend(attributes.problems.iter().cloned());
+    }
+
+    problems
 }
 
 #[cfg(test)]
@@ -95,6 +127,97 @@ mod tests {
             parse_todo(Path::new("a.rs"), 1, "// FIXME: see the TODO above").marker,
             TodoMarker::Fixme
         );
+    }
+
+    /// VAL-PARSE-120, VAL-PARSE-125: parentheses that promise a reference and
+    /// supply none are malformed, while the TODO itself is still reported as
+    /// untracked.
+    #[test]
+    fn empty_parentheses_are_malformed() {
+        for line in ["// TODO(): missing ref", "// TODO(, bidir): no ID"] {
+            let todo = parse_todo(Path::new("src/main.ts"), 17, line);
+            assert_eq!(todo.reference, Some(TodoReference::Untracked), "{line}");
+            assert_eq!(todo.problems, vec![TodoProblem::MissingReference], "{line}");
+            assert_eq!(
+                todo.problems[0].message(),
+                "missing ref; expected TODO(<ref>):"
+            );
+        }
+    }
+
+    /// VAL-PARSE-122: an opening parenthesis that is never closed is malformed.
+    #[test]
+    fn an_unclosed_parenthesis_is_malformed() {
+        let todo = parse_todo(
+            Path::new("src/lib.rs"),
+            3,
+            "// TODO(TASK-123: missing close paren",
+        );
+        assert_eq!(todo.reference, Some(TodoReference::Untracked));
+        assert_eq!(todo.problems, vec![TodoProblem::UnclosedParenthesis]);
+        assert!(todo.problems[0].message().contains("closing parenthesis"));
+    }
+
+    /// VAL-PARSE-121, VAL-PARSE-123, VAL-PARSE-124, VAL-PARSE-128: syntax the
+    /// grammar does not claim is an untracked TODO, not an error.
+    #[test]
+    fn tolerated_syntax_reports_no_problem() {
+        for (line, reference) in [
+            ("// TODO(not-an-id): lowercase", TodoReference::Untracked),
+            ("// TODO(alice): a person", TodoReference::Untracked),
+            (
+                "// TODO)TASK-123(: reversed parens",
+                TodoReference::Untracked,
+            ),
+            (
+                "// TODO(TASK-123, ): empty attr after comma",
+                TodoReference::Tracked("TASK-123".to_string()),
+            ),
+            (
+                "// TODO(TASK-123) no colon here",
+                TodoReference::Tracked("TASK-123".to_string()),
+            ),
+        ] {
+            let todo = parse_todo(Path::new("src/lib.rs"), 1, line);
+            assert_eq!(todo.reference, Some(reference), "{line}");
+            assert!(!todo.is_malformed(), "{line}: {:?}", todo.problems);
+        }
+    }
+
+    /// VAL-PARSE-126, VAL-PARSE-127: an attribute problem reaches the TODO it
+    /// was found in.
+    #[test]
+    fn attribute_problems_reach_the_todo() {
+        let todo = parse_todo(
+            Path::new("src/lib.rs"),
+            9,
+            "// TODO(TASK-123, assignee=): missing value",
+        );
+        assert!(todo.is_tracked());
+        assert_eq!(
+            todo.problems,
+            vec![TodoProblem::AttributeWithoutValue {
+                key: "assignee".to_string()
+            }]
+        );
+        assert_eq!(
+            todo.problems[0].to_string(),
+            "attribute 'assignee=' has no value; expected assignee=<value>"
+        );
+    }
+
+    #[test]
+    fn well_formed_todos_have_no_problems() {
+        for line in [
+            "// TODO: someday",
+            "// TODO(TASK-1): tracked",
+            "// TODO(TASK-1, bidir, labels=a,b, status=\"In Progress\"): full",
+            "// TODO(new=\"Ship it\"): new issue",
+            "// FIXME TASK-9: legacy",
+        ] {
+            let todo = parse_todo(Path::new("src/lib.rs"), 1, line);
+            assert!(!todo.is_malformed(), "{line}: {:?}", todo.problems);
+        }
     }
 
     #[test]

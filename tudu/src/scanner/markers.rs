@@ -327,6 +327,75 @@ mod tests {
         assert_eq!(todos[1].issue_ref(), Some("BUG-2"));
     }
 
+    /// VAL-PARSE-140, VAL-PARSE-141, VAL-PARSE-142: every marker on a line is
+    /// parsed on its own, so neighbouring TODOs never share a reference.
+    #[test]
+    fn several_todos_on_one_line_are_parsed_independently() {
+        for (contents, expected) in [
+            (
+                "// TODO(TASK-1): first thing // TODO(TASK-2): second thing",
+                vec![
+                    TodoReference::Tracked("TASK-1".to_string()),
+                    TodoReference::Tracked("TASK-2".to_string()),
+                ],
+            ),
+            (
+                "// TODO(TASK-1): first // FIXME(BUG-2): second",
+                vec![
+                    TodoReference::Tracked("TASK-1".to_string()),
+                    TodoReference::Tracked("BUG-2".to_string()),
+                ],
+            ),
+            (
+                "// TODO(TASK-1): tracked // TODO: untracked",
+                vec![
+                    TodoReference::Tracked("TASK-1".to_string()),
+                    TodoReference::Untracked,
+                ],
+            ),
+        ] {
+            let todos = todos("a.rs", contents);
+            let references: Vec<TodoReference> = todos
+                .iter()
+                .map(|todo| todo.reference.clone().expect("a reference"))
+                .collect();
+            assert_eq!(references, expected, "{contents}");
+            assert!(todos.iter().all(|todo| todo.line_number == 1), "{contents}");
+        }
+    }
+
+    /// VAL-PARSE-140: attributes stay with the marker that declares them.
+    #[test]
+    fn attributes_are_not_shared_between_markers_on_one_line() {
+        let todos = todos(
+            "a.rs",
+            "// TODO(TASK-1, bidir): first // TODO(TASK-2, labels=urgent,backend): second\n",
+        );
+
+        assert_eq!(todos.len(), 2);
+        let first = todos[0].attributes.as_ref().expect("attributes");
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first.contains_key("bidir"));
+
+        let second = todos[1].attributes.as_ref().expect("attributes");
+        assert_eq!(
+            second.get("labels"),
+            Some(&crate::parser::TodoAttributeValue::List(vec![
+                "urgent".to_string(),
+                "backend".to_string()
+            ]))
+        );
+    }
+
+    /// VAL-PARSE-143
+    #[test]
+    fn an_inline_todo_after_code_is_found() {
+        let todos = todos("a.js", "this.cache = null; // TODO: add Redis cache here\n");
+        assert_eq!(todos.len(), 1);
+        assert_eq!(todos[0].reference, Some(TodoReference::Untracked));
+        assert_eq!(todos[0].comment_text, "TODO: add Redis cache here");
+    }
+
     /// VAL-SCAN-027
     #[test]
     fn markers_in_strings_and_identifiers_are_not_reported() {
