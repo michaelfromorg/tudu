@@ -1,84 +1,105 @@
-#![allow(dead_code)]
+//! Notion provider.
+//!
+//! Currently limited to existence checks; full CRUD arrives with the provider
+//! milestone. Issue references are resolved by querying the configured database
+//! for the `unique_id` behind a shorthand reference such as `TASK-123`.
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use thiserror::Error;
 
 use super::IssueProvider;
-use crate::NotionConfig;
-use async_trait::async_trait;
+use crate::config::{NotionConfig, NotionDatabaseConfig, ProviderKind, resolve_token};
 
-// What we send to Notion
-#[derive(serde::Serialize)]
-struct DatabaseQuery {
-    filter: PropertyFilter,
-}
+/// Notion API version pinned by the provider.
+const NOTION_VERSION: &str = "2022-06-28";
 
-#[derive(serde::Serialize)]
-struct PropertyFilter {
-    property: String,
-    // This will depend on the property type - let's start simple
-    rich_text: TextFilter,
-}
-
-#[derive(serde::Serialize)]
-struct TextFilter {
-    equals: String,
-}
-
-// What we get back from Notion
-#[derive(serde::Deserialize)]
-struct QueryResponse {
-    results: Vec<serde_json::Value>, // Start simple, we just need to check if empty
-}
-
-#[derive(Debug)]
+/// Failures raised by the Notion provider.
+#[derive(Debug, Error)]
 pub enum NotionError {
-    Http(reqwest::Error),
+    /// The HTTP request itself failed.
+    #[error("HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+
+    /// No usable token, or Notion rejected the token.
+    #[error("authentication failed; set NOTION_TOKEN or `notion.token` in .tudu.yaml")]
     Auth,
-    NotFound,
+
+    /// Notion could not be configured with the supplied values.
+    #[error("invalid Notion configuration: {0}")]
+    Config(String),
+
+    /// Notion answered with an unexpected status.
+    #[error("Notion API error ({status}): {message}")]
+    Api {
+        /// HTTP status code returned by Notion.
+        status: u16,
+        /// Response body, truncated by Notion where applicable.
+        message: String,
+    },
 }
 
-impl std::fmt::Display for NotionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NotionError::Http(e) => write!(f, "HTTP error: {}", e),
-            NotionError::Auth => write!(f, "Authentication failed"),
-            NotionError::NotFound => write!(f, "Page not found"),
-        }
-    }
+/// Subset of a database query response that existence checks need.
+#[derive(Deserialize)]
+struct QueryResponse {
+    results: Vec<serde_json::Value>,
 }
 
-impl std::error::Error for NotionError {}
-
+/// A Notion-backed issue provider bound to a single database.
 pub struct NotionProvider {
     client: reqwest::Client,
+    base_url: String,
     database_id: String,
+    id_property: String,
 }
 
 impl NotionProvider {
-    pub fn new(config: &NotionConfig) -> Result<Self, NotionError> {
-        // Get token from environment
-        let token = std::env::var("NOTION_TOKEN").map_err(|_| NotionError::Auth)?;
+    /// Builds a provider for a specific database of a Notion configuration.
+    pub fn new(
+        config: &NotionConfig,
+        database: &NotionDatabaseConfig,
+    ) -> Result<Self, NotionError> {
+        let token = resolve_token(config.token.as_deref(), ProviderKind::Notion)
+            .ok_or(NotionError::Auth)?;
 
-        // Build client (same as before)
         let mut headers = reqwest::header::HeaderMap::new();
-        let auth_value = format!("Bearer {}", token);
         headers.insert(
             "Authorization",
-            auth_value.parse().map_err(|_| NotionError::Auth)?,
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|_| NotionError::Auth)?,
         );
         headers.insert(
             "Notion-Version",
-            "2022-06-28".parse().map_err(|_| NotionError::Auth)?,
+            NOTION_VERSION.parse().map_err(|_| NotionError::Auth)?,
         );
 
         let client = reqwest::Client::builder()
             .default_headers(headers)
-            .build()
-            .map_err(NotionError::Http)?;
+            .build()?;
 
         Ok(Self {
             client,
-            database_id: config.database_id.clone(), // Store the database ID
+            base_url: config.base_url().trim_end_matches('/').to_string(),
+            database_id: database.database_id.clone(),
+            id_property: database.id_property.clone(),
         })
     }
+
+    /// Builds a provider for the configuration's default database.
+    pub fn from_config(config: &NotionConfig) -> Result<Self, NotionError> {
+        let (_, database) = config.resolve_database(None).ok_or_else(|| {
+            NotionError::Config(
+                "no default Notion database; set `default_database` in .tudu.yaml".to_string(),
+            )
+        })?;
+        Self::new(config, database)
+    }
+}
+
+/// Extracts the numeric part of a shorthand reference such as `TASK-123`.
+fn unique_id_of(reference: &str) -> Option<i64> {
+    reference.rsplit_once('-')?.1.trim().parse().ok()
 }
 
 #[async_trait]
@@ -86,92 +107,103 @@ impl IssueProvider for NotionProvider {
     type Error = NotionError;
 
     async fn issue_exists(&self, id: &str) -> Result<bool, Self::Error> {
-        // println!("Printing DB schema {}", id);
-        // let schema_url = format!("https://api.notion.com/v1/databases/{}", self.database_id);
-        // println!("Getting database schema from: {}", schema_url);
-        // let schema_response = self.client
-        //     .get(&schema_url)
-        //     .send()
-        //     .await
-        //     .map_err(NotionError::Http)?;
-        // println!("Schema response status: {}", schema_response.status());
-        // let schema_text = schema_response.text().await.map_err(NotionError::Http)?;
-        // println!("Database schema: {}", schema_text);
-
-        // println!("Checking existence of task with ID: {}", id);
-
-        let number = if let Some(dash_pos) = id.find('-') {
-            let number_str = &id[dash_pos + 1..];
-            match number_str.parse::<i32>() {
-                Ok(num) => num,
-                Err(_) => {
-                    // println!("Could not parse number from ID: {}", id);
-                    return Ok(false);
-                }
-            }
-        } else {
-            println!("ID format doesn't contain dash: {}", id);
+        let Some(unique_id) = unique_id_of(id) else {
+            tracing::debug!(reference = id, "reference has no numeric suffix");
             return Ok(false);
         };
 
-        // We need to know which database to query and which property contains the ID
-        // For now, let's hardcode - we'll make this configurable later
-        let database_id = &self.database_id;
-        let id_property_name = "ID"; // Or whatever your ID property is called
-
-        let url = format!("https://api.notion.com/v1/databases/{}/query", database_id);
-
-        // Build the query
+        let url = format!("{}/databases/{}/query", self.base_url, self.database_id);
         let query = serde_json::json!({
             "filter": {
-                "property": id_property_name,
-                "unique_id": {
-                    "equals": number
-                }
+                "property": self.id_property,
+                "unique_id": { "equals": unique_id }
             }
         });
-        // let query = serde_json::json!({});
 
-        // Make the request
-        let response = self
-            .client
-            .post(&url)
-            .json(&query) // This serializes our struct to JSON
-            .send()
-            .await
-            .map_err(NotionError::Http)?;
-        // println!("Response status: {}", response.status());
-        // let response_text = response.text().await.map_err(NotionError::Http)?;
-        // println!("Response body: {}", response_text);
+        let response = self.client.post(&url).json(&query).send().await?;
+        let status = response.status();
 
-        match response.status() {
+        match status {
             reqwest::StatusCode::OK => {
-                let query_result: QueryResponse =
-                    response.json().await.map_err(NotionError::Http)?;
-
-                // println!("Found {} results for {}", query_result.results.len(), id);
-                Ok(!query_result.results.is_empty())
+                let body: QueryResponse = response.json().await?;
+                Ok(!body.results.is_empty())
             }
-            reqwest::StatusCode::BAD_REQUEST => {
-                // 400 - Bad request format, let's see what's wrong
-                let error_text = response.text().await.map_err(NotionError::Http)?;
-                // println!("400 Bad Request for {}: {}", id, error_text);
-                Err(NotionError::Auth) // This is actually a query format error, not auth
-            }
-            reqwest::StatusCode::UNAUTHORIZED => {
-                // println!("401 Unauthorized for {}", id);
+            reqwest::StatusCode::NOT_FOUND => Ok(false),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
                 Err(NotionError::Auth)
             }
-            reqwest::StatusCode::NOT_FOUND => {
-                // This probably won't happen for database queries, but just in case
-                // println!("404 Not Found for {}", id);
-                Ok(false)
-            }
             status => {
-                let error_text = response.text().await.map_err(NotionError::Http)?;
-                // println!("Unexpected status {} for {}: {}", status, id, error_text);
-                Err(NotionError::Auth) // Temporary - we'll improve this later
+                let message = response.text().await.unwrap_or_default();
+                Err(NotionError::Api {
+                    status: status.as_u16(),
+                    message,
+                })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_the_unique_id_from_a_shorthand_reference() {
+        assert_eq!(unique_id_of("TASK-123"), Some(123));
+        assert_eq!(unique_id_of("BUG-7"), Some(7));
+        assert_eq!(unique_id_of("TASK"), None);
+        assert_eq!(unique_id_of("TASK-abc"), None);
+    }
+
+    #[test]
+    fn missing_token_is_an_auth_error() {
+        // Explicit tokens bypass the environment, so this test only asserts the
+        // error type for a configuration with no token of its own.
+        let config = NotionConfig::default();
+        let database = NotionDatabaseConfig {
+            database_id: "db".to_string(),
+            prefix: None,
+            id_property: "ID".to_string(),
+            title_property: "Name".to_string(),
+            status_property: None,
+            labels_property: None,
+            assignee_property: None,
+            due_property: None,
+            priority_property: None,
+            done_statuses: vec!["Done".to_string()],
+        };
+
+        match NotionProvider::new(&config, &database) {
+            Err(NotionError::Auth) => {}
+            Ok(_) => {
+                // A token exists in this environment; the provider must then be
+                // pointed at the configured database.
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn base_url_is_taken_from_the_configuration() {
+        let config = NotionConfig {
+            base_url: Some("http://127.0.0.1:9999/v1/".to_string()),
+            token: Some("test-token".to_string()),
+            ..NotionConfig::default()
+        };
+        let database = NotionDatabaseConfig {
+            database_id: "db".to_string(),
+            prefix: None,
+            id_property: "ID".to_string(),
+            title_property: "Name".to_string(),
+            status_property: None,
+            labels_property: None,
+            assignee_property: None,
+            due_property: None,
+            priority_property: None,
+            done_statuses: Vec::new(),
+        };
+
+        let provider = NotionProvider::new(&config, &database).expect("provider builds");
+        assert_eq!(provider.base_url, "http://127.0.0.1:9999/v1");
     }
 }

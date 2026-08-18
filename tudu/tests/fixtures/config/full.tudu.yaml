@@ -1,0 +1,54 @@
+# Full configuration in the PRD shorthand form (top-level provider keys).
+origin: github.com/org/repo
+issue_tracker: NOTION # NOTION | GITHUB | GITLAB | JIRA | LINEAR
+mode: validate # validate | sync
+
+scan:
+  ignore:
+    - target/
+    - node_modules/
+    - vendor/**
+  include:
+    - "**/*"
+  match_case_insensitive: false
+
+notion:
+  databases:
+    tasks:
+      database_id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      prefix: TASK
+      status_property: Status
+      labels_property: Labels
+      assignee_property: Assignee
+      due_property: Due
+      done_statuses: ["Done", "Resolved"]
+    bugs:
+      database_id: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      prefix: BUG
+      status_property: State
+      labels_property: Tags
+      assignee_property: Owner
+      priority_property: Priority
+      done_statuses: ["Fixed", "Won't Fix", "Closed"]
+  default_database: tasks
+
+github:
+  owner: org
+  repo: repo
+
+sync:
+  default_direction: one_way # one_way | bidir
+  create_on_missing: false
+  close_on_todo_delete: ask # ask | never | always
+  update_from: none # none | issue | comment
+  patch_dir: .tudu/patches
+
+auth:
+  type: apitoken # none | apitoken
+  tokens_cache: ~/.tudu/authtokens.yaml
+  options:
+    username: alice@example.com
+
+output:
+  format: standard # standard | json
+  verbose: false

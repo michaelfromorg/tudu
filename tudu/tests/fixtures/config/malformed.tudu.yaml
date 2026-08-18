@@ -1,0 +1,4 @@
+scan:
+  ignore:
+    - target/
+   include: "this indentation is invalid: [

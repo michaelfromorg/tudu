@@ -1,0 +1,43 @@
+# All five providers declared through the tagged `providers` map form.
+issue_tracker: github
+mode: sync
+
+providers:
+  notion:
+    type: notion
+    databases:
+      tasks:
+        database_id: "25dc4188fa0e806c9dd1f4e7327751c5"
+        prefix: TASK
+        id_property: ID
+        done_statuses: ["Done"]
+    default_database: tasks
+  github:
+    type: github
+    owner: michaelfromyeg
+    repo: tudu
+  gitlab:
+    type: gitlab
+    project: group/proj
+    base_url: https://gitlab.example.com/api/v4
+  jira:
+    type: jira
+    server: https://example.atlassian.net
+    project: PROJ
+    email: alice@example.com
+  linear:
+    type: linear
+    team: LIN
+
+sync:
+  default_direction: bidir
+  create_on_missing: true
+  close_on_todo_delete: always
+  update_from: issue
+  patch_dir: build/patches
+  state_file: build/state.json
+  anchor_context_lines: 5
+
+output:
+  format: json
+  verbose: true

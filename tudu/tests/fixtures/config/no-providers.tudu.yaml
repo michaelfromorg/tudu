@@ -1,0 +1,10 @@
+# Provider-free configuration, used by CLI tests so that no network call can
+# happen regardless of which tracker tokens exist in the environment.
+mode: validate
+scan:
+  ignore: []
+  include: []
+  match_case_insensitive: false
+output:
+  format: standard
+  verbose: false
