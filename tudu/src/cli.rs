@@ -32,6 +32,10 @@ pub enum Command {
     Sync(SyncArgs),
     /// File untracked TODOs as issues in the configured tracker.
     File(FileArgs),
+    /// Add or update a tracked TODO at a specific file/line location.
+    Link(LinkArgs),
+    /// Report drift between TODOs and issue tracker state (read-only).
+    Status(StatusArgs),
 }
 
 /// Arguments for the `tudu scan` subcommand.
@@ -129,6 +133,63 @@ pub struct FileArgs {
     pub basepath: Option<PathBuf>,
 }
 
+/// Arguments for the `tudu link` subcommand.
+#[derive(Parser, Debug, Clone)]
+pub struct LinkArgs {
+    /// The issue reference to link, e.g. `TASK-123` or `gh:org/repo#42`.
+    #[arg(long, value_name = "REF")]
+    pub id: String,
+
+    /// The file to insert or update the TODO in.
+    #[arg(long, value_name = "PATH")]
+    pub file: PathBuf,
+
+    /// The 1-based line number to link at.
+    #[arg(long, value_name = "N")]
+    pub line: usize,
+
+    /// The comment text after the colon.
+    #[arg(value_name = "TEXT")]
+    pub text: String,
+
+    /// Configuration file to use (defaults to <basepath>/.tudu.yaml).
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Directory that relative configuration paths resolve against.
+    #[arg(long, value_name = "DIR")]
+    pub basepath: Option<PathBuf>,
+}
+
+/// Arguments for the `tudu status` subcommand.
+#[derive(Parser, Debug, Clone)]
+pub struct StatusArgs {
+    /// File or directory to report drift for (defaults to the current directory).
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
+
+    /// Only report drift on or after this date (inclusive, YYYY-MM-DD or
+    /// ISO-8601).
+    #[arg(long, value_name = "DATE")]
+    pub since: Option<String>,
+
+    /// Output format: standard or json (overrides config).
+    #[arg(long, value_name = "FORMAT")]
+    pub format: Option<String>,
+
+    /// Show verbose output.
+    #[arg(short, long)]
+    pub verbose: bool,
+
+    /// Configuration file to use (defaults to <basepath>/.tudu.yaml).
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Directory that relative configuration paths resolve against.
+    #[arg(long, value_name = "DIR")]
+    pub basepath: Option<PathBuf>,
+}
+
 impl ScanArgs {
     /// The path to scan, defaulting to the current directory.
     pub fn scan_path(&self) -> PathBuf {
@@ -168,6 +229,8 @@ impl Args {
             Command::Scan(scan) => scan.verbose,
             Command::Sync(sync) => sync.verbose,
             Command::File(file) => file.verbose,
+            Command::Link(_) => false,
+            Command::Status(status) => status.verbose,
         }
     }
 }
@@ -178,6 +241,8 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
         Command::Scan(scan_args) => run_scan(scan_args).await,
         Command::Sync(sync_args) => run_sync_command(sync_args).await,
         Command::File(file_args) => run_file_command(file_args).await,
+        Command::Link(link_args) => run_link_command(link_args),
+        Command::Status(status_args) => run_status_command(status_args).await,
     }
 }
 
@@ -352,6 +417,100 @@ async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `tudu link`
+// ---------------------------------------------------------------------------
+
+/// Runs the `tudu link` subcommand.
+fn run_link_command(args: &LinkArgs) -> anyhow::Result<()> {
+    let result = crate::link::link(&crate::link::LinkInput {
+        reference: &args.id,
+        file: &args.file,
+        line: args.line,
+        text: &args.text,
+    })
+    .context("failed to link TODO")?;
+
+    let report = output::render_link_report(&result);
+    print!("{report}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `tudu status`
+// ---------------------------------------------------------------------------
+
+/// Runs the `tudu status` subcommand.
+async fn run_status_command(args: &StatusArgs) -> anyhow::Result<()> {
+    let basepath = status_basepath(args);
+    let config =
+        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+
+    let format = resolve_status_format(args, &config)?;
+    let verbose = args.verbose || config.output.verbose;
+
+    let since = match args.since.as_deref() {
+        Some(value) => Some(crate::status::parse_since_date(value).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
+
+    let options = scanner::ScanOptions::from_config(&config.scan);
+    let scan_path = status_scan_path(args);
+    let todos = scanner::scan_path_with(&scan_path, &options)
+        .with_context(|| format!("failed to scan '{}'", scan_path.display()))?;
+
+    let registry = build_validation_registry(&config)?;
+
+    let state_path = resolve_state_path(&config, &basepath);
+    let state = crate::state::StateFile::load(&state_path)
+        .context("failed to load state")?
+        .unwrap_or_default();
+
+    let input = crate::status::StatusInput {
+        todos: &todos,
+        registry: &registry,
+        state: &state,
+        policy: &config.sync,
+        since,
+    };
+    let result = crate::status::run_status(&input).await;
+
+    let report = output::render_status_report(&result, format, verbose)?;
+    print!("{report}");
+
+    Ok(())
+}
+
+/// The path to scan for `tudu status`, defaulting to the current directory.
+fn status_scan_path(args: &StatusArgs) -> PathBuf {
+    args.path.clone().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The basepath for `tudu status`.
+fn status_basepath(args: &StatusArgs) -> PathBuf {
+    if let Some(basepath) = &args.basepath {
+        return basepath.clone();
+    }
+    let path = status_scan_path(args);
+    if path.is_dir() {
+        return path;
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Resolves the output format for `tudu status`.
+fn resolve_status_format(args: &StatusArgs, config: &Config) -> Result<OutputFormat, TuduError> {
+    match args.format.as_deref() {
+        Some(value) => value.parse().map_err(|_| TuduError::InvalidOutputFormat {
+            value: value.to_string(),
+        }),
+        None => Ok(config.output.format),
+    }
 }
 
 // ---------------------------------------------------------------------------

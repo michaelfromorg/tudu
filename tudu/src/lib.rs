@@ -15,12 +15,14 @@ pub mod anchor;
 pub mod cli;
 pub mod config;
 pub mod error;
+pub mod link;
 pub mod output;
 pub mod parser;
 pub mod providers;
 pub mod reconciler;
 pub mod scanner;
 pub mod state;
+pub mod status;
 pub mod sync;
 pub mod writer;
 

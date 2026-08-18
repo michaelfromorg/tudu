@@ -838,6 +838,121 @@ fn render_file_json(result: &crate::sync::FileResult, apply: bool) -> Result<Str
     Ok(format!("{json}\n"))
 }
 
+// ===========================================================================
+// `tudu link` output rendering.
+// ===========================================================================
+
+/// Renders the `tudu link` result for the CLI.
+pub fn render_link_report(result: &crate::link::LinkResult) -> String {
+    let action = if result.inserted { "Linked" } else { "Updated" };
+    format!(
+        "{action} TODO({}) at {}:{}\n",
+        result.reference,
+        result.file.display(),
+        result.line
+    )
+}
+
+// ===========================================================================
+// `tudu status` output rendering.
+// ===========================================================================
+
+/// Renders the `tudu status` result for the CLI.
+pub fn render_status_report(
+    result: &crate::status::StatusResult,
+    format: OutputFormat,
+    _verbose: bool,
+) -> Result<String> {
+    match format {
+        OutputFormat::Standard => Ok(render_status_standard(result)),
+        OutputFormat::Json => render_status_json(result),
+    }
+}
+
+/// The human-readable heading for a status category.
+fn status_category_heading(category: &str) -> &'static str {
+    match category {
+        "unlinked_created_issue" => "Unlinked created issues",
+        "closed_with_active_todo" => "Closed issues with active TODOs",
+        "text_drift" => "TODO text drift",
+        "reopened_issue" => "Reopened issues",
+        "unknown_ref" => "Unknown references",
+        _ => "Drift",
+    }
+}
+
+/// Renders the human-readable status report.
+fn render_status_standard(result: &crate::status::StatusResult) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Status: {} drift record(s)\n",
+        result.records.len()
+    ));
+
+    if result.records.is_empty() {
+        out.push_str("No drift detected.\n");
+        return out;
+    }
+
+    let mut current_category = "";
+    for record in &result.records {
+        if record.category != current_category {
+            current_category = record.category;
+            out.push_str(&format!("\n{}\n", status_category_heading(record.category)));
+        }
+        let file = record
+            .file
+            .as_ref()
+            .map(|f| f.display().to_string())
+            .unwrap_or_default();
+        let line = record.line.map(|l| format!(":{l}")).unwrap_or_default();
+        let reference = record.reference.as_deref().unwrap_or("");
+        out.push_str(&format!(
+            "  {file}{line} {reference} — {message}\n",
+            message = record.message
+        ));
+        out.push_str(&format!("    date: {}\n", record.date));
+    }
+
+    out
+}
+
+/// A JSON record for a status drift entry.
+#[derive(Serialize)]
+struct StatusRecordJson {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<usize>,
+    message: String,
+    date: String,
+}
+
+/// Renders the JSON status report.
+fn render_status_json(result: &crate::status::StatusResult) -> Result<String> {
+    let records: Vec<StatusRecordJson> = result
+        .records
+        .iter()
+        .map(|record| StatusRecordJson {
+            kind: "drift",
+            category: record.category.to_string(),
+            reference: record.reference.clone(),
+            file: record.file.as_ref().map(|f| f.display().to_string()),
+            line: record.line,
+            message: record.message.clone(),
+            date: record.date.clone(),
+        })
+        .collect();
+
+    let json = serde_json::to_string_pretty(&records).map_err(crate::error::TuduError::Json)?;
+    Ok(format!("{json}\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -845,6 +960,9 @@ mod tests {
 
     use super::*;
     use crate::parser::parse_todo;
+
+    // Placeholder so the module compiles when the status tests below are
+    // added; the real status tests live in `src/status.rs`.
 
     fn sample_todos() -> Vec<TodoItem> {
         vec![
