@@ -22,6 +22,7 @@ use ignore::{WalkBuilder, WalkState};
 
 use crate::config::ScanConfig;
 use crate::error::{Result, TuduError};
+use crate::parser::ParseOptions;
 use crate::scanner::languages;
 
 /// Ignore file read in addition to `.gitignore`, with the same syntax.
@@ -68,6 +69,13 @@ impl ScanOptions {
     /// default (`false`) reports only the conventional spelling.
     pub fn case_sensitive_markers(&self) -> bool {
         !self.case_insensitive
+    }
+
+    /// The parser options implied by this scan's case policy.
+    pub fn parse_options(&self) -> ParseOptions {
+        ParseOptions {
+            case_insensitive: self.case_insensitive,
+        }
     }
 }
 

@@ -6,25 +6,46 @@
 
 pub mod attributes;
 pub mod reference;
+pub mod syntax;
 pub mod types;
 
 use std::path::Path;
 
-pub use attributes::{parse_attributes_from_string, parse_todo_attributes};
-pub use reference::{is_valid_id, parse_todo_reference};
-pub use types::{TodoAttributeValue, TodoItem, TodoMarker, TodoReference};
+pub use attributes::{attributes_of, parse_attributes_from_string, parse_todo_attributes};
+pub use reference::{
+    is_valid_id, is_valid_id_with, parse_reference, parse_todo_reference,
+    parse_todo_reference_with, reference_of,
+};
+pub use syntax::{TodoSyntax, find_todo};
+pub use types::{ParseOptions, TodoAttributeValue, TodoItem, TodoMarker, TodoReference};
+
+/// Parses a single TODO line into a [`TodoItem`] with the default options.
+pub fn parse_todo(file_path: &Path, line_number: usize, line: &str) -> TodoItem {
+    parse_todo_with(file_path, line_number, line, &ParseOptions::default())
+}
 
 /// Parses a single TODO line into a [`TodoItem`].
 ///
 /// The comment coordinates of the result (marker kind, indentation and comment
 /// span) are derived from `line` alone; the scanner overwrites them with the
-/// exact values it collected while extracting the comment.
-pub fn parse_todo(file_path: &Path, line_number: usize, line: &str) -> TodoItem {
+/// exact values it collected while extracting the comment. The line number is
+/// stored as given, and the scanner counts lines from 1.
+pub fn parse_todo_with(
+    file_path: &Path,
+    line_number: usize,
+    line: &str,
+    options: &ParseOptions,
+) -> TodoItem {
+    let syntax = find_todo(line);
+
     TodoItem {
         file_path: file_path.to_path_buf(),
         line_number,
         line_content: line.trim().to_string(),
-        marker: marker_of(line),
+        marker: syntax
+            .as_ref()
+            .map(|syntax| syntax.marker)
+            .unwrap_or_default(),
         comment_text: line.trim().to_string(),
         indentation: line
             .chars()
@@ -32,18 +53,8 @@ pub fn parse_todo(file_path: &Path, line_number: usize, line: &str) -> TodoItem 
             .collect(),
         comment_start_line: line_number,
         comment_end_line: line_number,
-        reference: parse_todo_reference(line),
-        attributes: parse_todo_attributes(line),
-    }
-}
-
-/// The marker word that comes first in `line`, defaulting to `TODO`.
-fn marker_of(line: &str) -> TodoMarker {
-    let lowered = line.to_ascii_lowercase();
-    match (lowered.find("todo"), lowered.find("fixme")) {
-        (Some(todo), Some(fixme)) if fixme < todo => TodoMarker::Fixme,
-        (None, Some(_)) => TodoMarker::Fixme,
-        _ => TodoMarker::Todo,
+        reference: syntax.as_ref().map(|syntax| reference_of(syntax, options)),
+        attributes: syntax.as_ref().and_then(attributes_of),
     }
 }
 

@@ -30,7 +30,7 @@ pub use languages::{
     is_supported_path_with_case, language_for_path, languages_for_path,
     languages_for_path_with_case,
 };
-pub use markers::{MarkerMatch, find_markers, find_todos, find_todos_with};
+pub use markers::{MarkerMatch, find_markers, find_todos, find_todos_matching, find_todos_with};
 pub use walker::{ScanOptions, TUDU_IGNORE_FILE, walk_files};
 
 /// Scans a file or directory with the default options.
@@ -93,7 +93,13 @@ pub fn read_text_file(path: &Path) -> Result<Option<String>> {
 fn todos_in(contents: &str, path: &Path, options: &ScanOptions) -> Vec<TodoItem> {
     let syntax = CommentSyntax::for_path_with_case(path, options.case_insensitive)
         .unwrap_or_else(CommentSyntax::generic);
-    find_todos_with(contents, path, &syntax, options.case_sensitive_markers())
+    find_todos_matching(
+        contents,
+        path,
+        &syntax,
+        options.case_sensitive_markers(),
+        &options.parse_options(),
+    )
 }
 
 /// Walks `directory` and scans every file the walker yields.

@@ -287,17 +287,16 @@ fn tracked_and_untracked_markers_are_classified_in_the_output() {
         .map(|record| record["reference"]["kind"].as_str().expect("a kind"))
         .collect();
     assert_eq!(
-        &kinds[..4],
-        ["untracked", "untracked", "untracked", "tracked"]
+        kinds,
+        ["untracked", "untracked", "untracked", "tracked", "tracked"]
     );
     assert_eq!(records[3]["reference"]["id"], "TASK-1");
     assert_eq!(records[0]["marker"], "todo");
     assert_eq!(records[1]["marker"], "fixme");
 
-    // The legacy `TODO TASK-2:` form is extracted with its line and text; the
-    // reference parser still reports it as untracked, which `m1-parser-references`
-    // fixes. Assert the part that the scanner owns.
+    // The legacy `TODO TASK-2:` form (no parentheses) is tracked too.
     assert_eq!(records[4]["line"], 5);
+    assert_eq!(records[4]["reference"]["id"], "TASK-2");
     assert!(
         records[4]["content"]
             .as_str()

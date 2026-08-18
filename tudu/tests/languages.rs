@@ -307,12 +307,10 @@ fn markers_are_case_insensitive_but_respect_word_boundaries() {
 /// VAL-SCAN-029
 #[test]
 fn fixme_behaves_exactly_like_todo() {
-    // The legacy `MARKER ID:` form is extracted for both markers alike; turning
-    // it into a tracked reference belongs to the reference parser.
     let cases = [
         ("// {}: untracked", None),
         ("// {}(TASK-1): tracked", Some("TASK-1")),
-        ("// {} TASK-1: legacy", None),
+        ("// {} TASK-1: legacy", Some("TASK-1")),
         ("code(); // {}(TASK-1): inline", Some("TASK-1")),
     ];
 

@@ -74,17 +74,17 @@ Found 37 TODOs:
     - prop.priority: high
     - status: In Progress
   Line 28: // TODO TASK-567: old style without parentheses
-    Not synced
+    Tracking issue TASK-567
     No attributes
   Line 29: // FIXME BUG-890: another legacy format
-    Not synced
+    Tracking issue BUG-890
     No attributes
   Line 40: TODO(TASK-777): multi-line block comment
     Tracking issue TASK-777
     No attributes
   Line 44: /* TODO(BUG-888, labels=critical): another block style
     Tracking issue BUG-888
-    - labels: critical
+    - labels: ["critical"]
   Line 47: // TODO(TASK-111): C++ style comment
     Tracking issue TASK-111
     No attributes
@@ -98,7 +98,7 @@ Found 37 TODOs:
   Line 51: // TODO(TASK-2000, labels=feature, status=Todo, section=parser, db=tasks): Notion-specific attributes
     Tracking issue TASK-2000
     - db: tasks
-    - labels: feature
+    - labels: ["feature"]
     - section: parser
     - status: Todo
   Line 56: // TODO(TASK-501): inject dependencies instead of direct instantiation
@@ -112,7 +112,7 @@ Found 37 TODOs:
     No attributes
   Line 64: // TODO(TASK-701, labels=performance): implement caching
     Tracking issue TASK-701
-    - labels: performance
+    - labels: ["performance"]
   Line 67: // TODO: hash passwords properly
     Not synced
     No attributes

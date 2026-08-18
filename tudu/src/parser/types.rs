@@ -3,6 +3,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Options that change how a TODO comment is parsed.
+///
+/// Built from the `scan` section of `.tudu.yaml`; the default is the documented
+/// configuration default (upper-case issue IDs only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// Whether issue references may be spelled in lower case, mirroring
+    /// `scan.match_case_insensitive`. A reference is always reported with the
+    /// spelling it has in the source.
+    pub case_insensitive: bool,
+}
+
 /// The marker word that introduced a TODO comment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TodoMarker {

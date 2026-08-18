@@ -20,7 +20,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::parser::{TodoItem, TodoMarker, parse_todo};
+use crate::parser::syntax::has_legacy_reference;
+use crate::parser::{ParseOptions, TodoItem, TodoMarker, parse_todo_with};
 use crate::scanner::extractor::{CommentSpan, extract_comment_spans};
 use crate::scanner::languages::CommentSyntax;
 
@@ -31,12 +32,6 @@ static ANY_CASE_MARKER: LazyLock<Regex> =
 /// Matches marker words in their conventional upper case spelling only.
 static UPPER_CASE_MARKER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(TODO|FIXME)\b").expect("marker pattern is a valid regex"));
-
-/// Matches a legacy reference and its colon, as in `TODO TASK-1: text`.
-static LEGACY_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[ \t]+[A-Za-z][A-Za-z0-9_./#:-]*[-#][A-Za-z0-9_./#-]*[ \t]*:")
-        .expect("legacy reference pattern is a valid regex")
-});
 
 /// Characters that decorate a comment before its text, such as the `*` of a
 /// Javadoc block or the third `/` of a Rust doc comment.
@@ -76,17 +71,41 @@ pub fn find_todos(contents: &str, file_path: &Path) -> Vec<TodoItem> {
 /// Finds every TODO comment in `contents` with an explicit comment syntax.
 ///
 /// With `case_sensitive` set, only the conventional `TODO`/`FIXME` spelling is
-/// reported; otherwise any casing is.
+/// reported; otherwise any casing is. References are parsed with the default
+/// [`ParseOptions`]; use [`find_todos_matching`] to relax the case of issue IDs
+/// as well.
 pub fn find_todos_with(
     contents: &str,
     file_path: &Path,
     syntax: &CommentSyntax,
     case_sensitive: bool,
 ) -> Vec<TodoItem> {
+    find_todos_matching(
+        contents,
+        file_path,
+        syntax,
+        case_sensitive,
+        &ParseOptions::default(),
+    )
+}
+
+/// Finds every TODO comment in `contents` with explicit comment syntax, marker
+/// case policy, and parser options.
+///
+/// This is the entry point used by a configured scan, where
+/// `scan.match_case_insensitive` governs both the marker spelling and the case
+/// of issue IDs.
+pub fn find_todos_matching(
+    contents: &str,
+    file_path: &Path,
+    syntax: &CommentSyntax,
+    case_sensitive: bool,
+    options: &ParseOptions,
+) -> Vec<TodoItem> {
     let spans = extract_comment_spans(contents, syntax);
     find_markers(&spans, case_sensitive)
         .iter()
-        .map(|marker| to_todo_item(file_path, marker))
+        .map(|marker| to_todo_item(file_path, marker, options))
         .collect()
 }
 
@@ -159,19 +178,19 @@ fn is_marker(text: &str, start: usize, end: usize) -> bool {
         return true;
     }
 
-    LEGACY_REFERENCE.is_match(tail)
+    has_legacy_reference(tail)
 }
 
 /// Builds a [`TodoItem`] from a marker, letting the parser read the reference
 /// and attributes from the comment text alone.
-fn to_todo_item(file_path: &Path, marker: &MarkerMatch) -> TodoItem {
+fn to_todo_item(file_path: &Path, marker: &MarkerMatch, options: &ParseOptions) -> TodoItem {
     let line = if marker.opener.is_empty() {
         marker.text.clone()
     } else {
         format!("{} {}", marker.opener, marker.text)
     };
 
-    let mut todo = parse_todo(file_path, marker.line_number, &line);
+    let mut todo = parse_todo_with(file_path, marker.line_number, &line, options);
     todo.marker = marker.marker;
     todo.comment_text = marker.text.clone();
     todo.indentation = marker.indentation.clone();
