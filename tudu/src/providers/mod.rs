@@ -1,50 +1,75 @@
 //! Issue tracker providers.
 //!
-//! Each provider talks to one tracker. The trait is intentionally small for now
-//! (existence checks and validation) and grows into full CRUD with the provider
-//! milestone.
+//! Each provider implements the [`IssueProvider`] trait, a small async CRUD
+//! surface over a tracker's API. The shared types in [`types`] normalize the
+//! fields every tracker has in common, so the rest of `tudu` can treat issues
+//! uniformly.
+//!
+//! Routing a TODO reference to the right provider is [`registry`]'s job:
+//! qualified references (`gh:`, `gl:`, `jira:`, `nt:`, `lin:`) go to the
+//! matching provider kind, and shorthand references (`TASK-123`) go to the
+//! provider whose configured prefix matches.
+//!
+//! Tokens are resolved by [`tokens`], which consults the config, per-provider
+//! environment variables, the override variable, and the on-disk cache.
 
+pub mod mock;
 pub mod notion;
+pub mod registry;
+pub mod tokens;
+pub mod types;
 
-use std::error::Error;
+pub use mock::{MockCall, MockProvider};
+pub use notion::NotionProvider;
+pub use registry::{ProviderEntry, ProviderRegistry, Route};
+pub use tokens::{TokenCache, TokenCacheError};
+pub use types::{CloseReason, Issue, IssuePatch, IssueState, NewIssue, ProviderError};
 
-pub use notion::{NotionError, NotionProvider};
-
-/// The outcome of validating a tracked TODO against a provider.
+/// The behaviour every issue tracker integration must provide.
 ///
-/// `tudu scan` uses this to decide whether a tracked reference is clean
-/// ([`IssueStatus::Open`]), points at a finished issue
-/// ([`IssueStatus::Closed`]), or names no issue the provider knows about
-/// ([`IssueStatus::NotFound`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IssueStatus {
-    /// The issue exists and is still open.
-    Open,
-    /// The issue exists but has been closed.
-    Closed,
-    /// The provider does not know about this issue ID.
-    NotFound,
-}
-
-/// Behaviour every issue tracker integration must provide.
+/// All methods are async so a provider can talk to a remote API. The trait
+/// uses the shared [`ProviderError`] so callers can match on errors without
+/// knowing which provider produced them.
+///
+/// `parse_ref` and `to_ref` are synchronous because they only translate
+/// between a reference string and an [`Issue`] identifier, with no network
+/// access.
 #[async_trait::async_trait]
-pub trait IssueProvider {
-    /// Provider-specific error type.
-    type Error: Error + Send + Sync + 'static;
-
-    /// Whether the tracker still knows about `id`.
-    async fn issue_exists(&self, id: &str) -> Result<bool, Self::Error>;
-
-    /// Validates `id` against the tracker, returning its status.
+pub trait IssueProvider: Send + Sync {
+    /// Fetches the issue identified by `id`.
     ///
-    /// The default implementation falls back to [`Self::issue_exists`], which
-    /// can only distinguish "found" from "not found"; providers that can also
-    /// report whether an issue is closed override this.
-    async fn validate_issue(&self, id: &str) -> Result<IssueStatus, Self::Error> {
-        match self.issue_exists(id).await {
-            Ok(true) => Ok(IssueStatus::Open),
-            Ok(false) => Ok(IssueStatus::NotFound),
-            Err(error) => Err(error),
-        }
-    }
+    /// `id` is the form returned by [`Self::parse_ref`] (for example
+    /// `TASK-123`, `gh:acme/app#42`, `PROJ-456`).
+    async fn fetch(&self, id: &str) -> Result<Issue, ProviderError>;
+
+    /// Creates a new issue from `new`.
+    ///
+    /// The returned [`Issue`] carries the provider-assigned identifier so the
+    /// caller can rewrite the TODO comment with it.
+    async fn create(&self, new: NewIssue) -> Result<Issue, ProviderError>;
+
+    /// Applies `patch` to the issue identified by `id`.
+    ///
+    /// Only fields present in `patch` are changed; the rest stay as they
+    /// were. Returns the updated issue.
+    async fn update(&self, id: &str, patch: IssuePatch) -> Result<Issue, ProviderError>;
+
+    /// Closes the issue identified by `id` for `reason`.
+    ///
+    /// Returns the issue in its final (closed) state.
+    async fn close(&self, id: &str, reason: CloseReason) -> Result<Issue, ProviderError>;
+
+    /// Parses `s` into a provider-specific issue identifier, when `s` is a
+    /// reference this provider owns.
+    ///
+    /// Returns `None` when `s` does not belong to this provider (wrong prefix,
+    /// wrong shape). This is the routing primitive: the registry asks each
+    /// provider whether it can parse a reference.
+    fn parse_ref(&self, s: &str) -> Option<String>;
+
+    /// Formats `issue` back into the reference form used in TODO comments.
+    ///
+    /// This is the inverse of [`Self::parse_ref`]: `to_ref(parse_ref(s))`
+    /// should round-trip to `s` for a reference this provider owns.
+    fn to_ref(&self, issue: &Issue) -> String;
 }

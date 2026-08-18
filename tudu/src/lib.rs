@@ -23,4 +23,7 @@ pub use cli::{Args, Command, ScanArgs};
 pub use config::Config;
 pub use error::{Result, TuduError};
 pub use parser::{TodoAttributeValue, TodoItem, TodoMarker, TodoReference};
-pub use providers::IssueStatus;
+pub use providers::{
+    CloseReason, Issue, IssuePatch, IssueProvider, IssueState, MockProvider, NewIssue,
+    ProviderEntry, ProviderError, ProviderRegistry, Route, TokenCache,
+};

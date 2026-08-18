@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
-use crate::config::{Config, DEFAULT_CONFIG_FILE, OutputFormat, ProviderConfig};
+use crate::config::{Config, DEFAULT_CONFIG_FILE, OutputFormat, ProviderConfig, ProviderKind};
 use crate::error::TuduError;
 use crate::output::{self, ValidationEntry, ValidationKind};
 use crate::parser::TodoItem;
-use crate::providers::{IssueProvider, IssueStatus, NotionProvider};
+use crate::providers::{NotionProvider, ProviderEntry, ProviderRegistry, Route};
 use crate::scanner;
 
 /// Keep TODO comments in sync with your issue tracker.
@@ -181,61 +181,58 @@ async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<
         return Vec::new();
     }
 
-    let mut entries = Vec::new();
+    let registry = match build_validation_registry(config) {
+        Ok(registry) => registry,
+        Err(error) => {
+            // A provider failed to construct (missing token, bad config). Report
+            // it against every tracked TODO so the user sees the failure.
+            return tracked
+                .iter()
+                .map(|todo| ValidationEntry {
+                    kind: ValidationKind::ProviderError(error.to_string()),
+                    file: todo.file_path.clone(),
+                    line: todo.line_number,
+                    reference: todo.issue_ref().unwrap_or("").to_string(),
+                    content: todo.line_content.clone(),
+                    provider: "configuration".to_string(),
+                })
+                .collect();
+        }
+    };
 
-    for (name, provider_config) in &config.providers {
-        let ProviderConfig::Notion(notion) = provider_config else {
-            tracing::debug!(provider = name, "validation not implemented for provider");
+    if registry.is_empty() {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::new();
+    for todo in &tracked {
+        let Some(reference) = todo.issue_ref() else {
             continue;
         };
 
-        let provider = match NotionProvider::from_config(notion) {
-            Ok(provider) => provider,
-            Err(error) => {
-                tracing::warn!(provider = name, %error, "skipping provider validation");
-                for todo in &tracked {
-                    if matches_provider(name, provider_config, todo) {
+        match registry.route(reference) {
+            Route::Hit(entry) => match entry.provider.fetch(reference).await {
+                Ok(issue) => {
+                    if issue.state.is_closed() {
                         entries.push(ValidationEntry {
-                            kind: ValidationKind::ProviderError(error.to_string()),
+                            kind: ValidationKind::Closed,
                             file: todo.file_path.clone(),
                             line: todo.line_number,
-                            reference: todo.issue_ref().unwrap_or("").to_string(),
+                            reference: reference.to_string(),
                             content: todo.line_content.clone(),
-                            provider: name.clone(),
+                            provider: entry.name.clone(),
                         });
                     }
+                    // Open issues are clean: no entry.
                 }
-                continue;
-            }
-        };
-
-        for todo in &tracked {
-            let Some(reference) = todo.issue_ref() else {
-                continue;
-            };
-
-            match provider.validate_issue(reference).await {
-                Ok(IssueStatus::Open) => {
-                    tracing::debug!(provider = name, reference, "issue is open");
-                }
-                Ok(IssueStatus::Closed) => {
-                    entries.push(ValidationEntry {
-                        kind: ValidationKind::Closed,
-                        file: todo.file_path.clone(),
-                        line: todo.line_number,
-                        reference: reference.to_string(),
-                        content: todo.line_content.clone(),
-                        provider: name.clone(),
-                    });
-                }
-                Ok(IssueStatus::NotFound) => {
+                Err(error) if error.is_not_found() => {
                     entries.push(ValidationEntry {
                         kind: ValidationKind::NotFound,
                         file: todo.file_path.clone(),
                         line: todo.line_number,
                         reference: reference.to_string(),
                         content: todo.line_content.clone(),
-                        provider: name.clone(),
+                        provider: entry.name.clone(),
                     });
                 }
                 Err(error) => {
@@ -245,9 +242,22 @@ async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<
                         line: todo.line_number,
                         reference: reference.to_string(),
                         content: todo.line_content.clone(),
-                        provider: name.clone(),
+                        provider: entry.name.clone(),
                     });
                 }
+            },
+            Route::MissingProvider(kind) => {
+                tracing::debug!(
+                    reference,
+                    provider_kind = kind.as_str(),
+                    "no provider configured for reference; skipping validation"
+                );
+            }
+            Route::UnknownPrefix(_) | Route::Unroutable => {
+                // A reference we can't route is left unvalidated rather than
+                // reported as an error: the full multi-provider integration
+                // (m2-linear-integration) decides how to surface these.
+                tracing::debug!(reference, "unroutable reference; skipping validation");
             }
         }
     }
@@ -255,12 +265,44 @@ async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<
     entries
 }
 
-/// Whether a TODO's reference belongs to the named provider.
-fn matches_provider(name: &str, _config: &ProviderConfig, _todo: &TodoItem) -> bool {
-    // For now, all tracked TODOs are validated against all configured providers.
-    // Prefix-based routing arrives with the full provider milestone.
-    let _ = (name, _config, _todo);
-    true
+/// Builds a validation registry from the configuration.
+///
+/// Only providers that can be instantiated today (Notion) are included; other
+/// kinds are added by their own features. Returns an error when a provider's
+/// configuration is present but cannot be built (missing token, bad database).
+fn build_validation_registry(
+    config: &Config,
+) -> Result<ProviderRegistry, crate::providers::ProviderError> {
+    let mut registry = ProviderRegistry::new();
+    for (name, provider_config) in &config.providers {
+        match provider_config {
+            ProviderConfig::Notion(notion) => {
+                let provider = NotionProvider::from_config(notion)?;
+                let prefixes: Vec<String> = notion
+                    .databases
+                    .values()
+                    .filter_map(|database| database.prefix.clone())
+                    .collect();
+                let mut entry = ProviderEntry::new(
+                    name.clone(),
+                    ProviderKind::Notion,
+                    std::sync::Arc::new(provider),
+                );
+                for prefix in prefixes {
+                    entry = entry.with_prefix(prefix);
+                }
+                registry.push(entry);
+            }
+            other => {
+                tracing::debug!(
+                    provider = name,
+                    kind = other.kind().as_str(),
+                    "validation not implemented for provider kind yet"
+                );
+            }
+        }
+    }
+    Ok(registry)
 }
 
 #[cfg(test)]
