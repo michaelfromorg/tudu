@@ -327,33 +327,46 @@ pub async fn reconcile(
             TodoReference::New { title } => {
                 // VAL-SYNC-015: `new` refs always create, regardless of
                 // `create_on_missing`.
-                let new_issue = new_issue_for(todo, title.as_deref());
                 let provider = registry
                     .entries()
                     .first()
                     .map(|entry| entry.name.clone())
                     .unwrap_or_else(|| "default".to_string());
-                plan.actions.push(Action::Create {
-                    target,
-                    new_issue,
-                    provider,
-                });
+                // VAL-CMD-032: a malformed attribute (e.g. an invalid due
+                // date) aborts the filing instead of being silently dropped.
+                match new_issue_for(todo, title.as_deref()) {
+                    Ok(new_issue) => plan.actions.push(Action::Create {
+                        target,
+                        new_issue,
+                        provider,
+                    }),
+                    Err(message) => plan.actions.push(Action::Error {
+                        reference: None,
+                        message,
+                    }),
+                }
             }
             TodoReference::Untracked => {
                 // VAL-SYNC-016 / VAL-SYNC-036: untracked TODOs create only under
                 // `create_on_missing`; otherwise they are report-only.
                 if policy.create_on_missing {
-                    let new_issue = new_issue_for(todo, None);
                     let provider = registry
                         .entries()
                         .first()
                         .map(|entry| entry.name.clone())
                         .unwrap_or_else(|| "default".to_string());
-                    plan.actions.push(Action::Create {
-                        target,
-                        new_issue,
-                        provider,
-                    });
+                    // VAL-CMD-032: a malformed attribute aborts the filing.
+                    match new_issue_for(todo, None) {
+                        Ok(new_issue) => plan.actions.push(Action::Create {
+                            target,
+                            new_issue,
+                            provider,
+                        }),
+                        Err(message) => plan.actions.push(Action::Error {
+                            reference: None,
+                            message,
+                        }),
+                    }
                 } else {
                     plan.actions.push(Action::Noop { target });
                 }
@@ -569,12 +582,19 @@ async fn reconcile_tracked(
         });
         // VAL-SYNC-017 / VAL-SYNC-019: comment→issue only under update_from=comment.
         if policy.update_from == UpdateFrom::Comment {
-            let patch = issue_patch_from_attributes(todo, Some(todo_text.clone()));
-            plan.actions.push(Action::UpdateIssue {
-                target: target.clone(),
-                patch,
-                provider: entry.name.clone(),
-            });
+            // VAL-CMD-032: a malformed attribute (e.g. an invalid due date)
+            // aborts the patch instead of being silently dropped.
+            match issue_patch_from_attributes(todo, Some(todo_text.clone())) {
+                Ok(patch) => plan.actions.push(Action::UpdateIssue {
+                    target: target.clone(),
+                    patch,
+                    provider: entry.name.clone(),
+                }),
+                Err(message) => plan.actions.push(Action::Error {
+                    reference: Some(reference.to_string()),
+                    message,
+                }),
+            }
         } else {
             // update_from=none or issue → no comment→issue write.
             plan.actions.push(Action::Warning {
@@ -636,11 +656,20 @@ async fn reconcile_tracked(
         message: format!("text drift between TODO and issue {reference} on first run"),
     });
     match (policy.update_from, direction) {
-        (UpdateFrom::Comment, _) => plan.actions.push(Action::UpdateIssue {
-            target: target.clone(),
-            patch: issue_patch_from_attributes(todo, Some(todo_text.clone())),
-            provider: entry.name.clone(),
-        }),
+        (UpdateFrom::Comment, _) => {
+            match issue_patch_from_attributes(todo, Some(todo_text.clone())) {
+                Ok(patch) => plan.actions.push(Action::UpdateIssue {
+                    target: target.clone(),
+                    patch,
+                    provider: entry.name.clone(),
+                }),
+                // VAL-CMD-032: a malformed attribute aborts the patch.
+                Err(message) => plan.actions.push(Action::Error {
+                    reference: Some(reference.to_string()),
+                    message,
+                }),
+            }
+        }
         (UpdateFrom::Issue, SyncDirection::Bidir) => plan.actions.push(Action::RewriteComment {
             target: target.clone(),
             new_text: issue_title.to_string(),
@@ -795,8 +824,10 @@ fn comment_text_for(todos: &[TodoItem], target: &TodoTarget) -> String {
 ///
 /// The title is the explicit `new="..."` title when present, otherwise the
 /// comment text after the colon. Attributes translate to labels, assignee,
-/// due, and provider-specific properties (VAL-SYNC-069).
-pub(crate) fn new_issue_for(todo: &TodoItem, new_title: Option<&str>) -> NewIssue {
+/// due, and provider-specific properties (VAL-SYNC-069). A malformed attribute
+/// (e.g. an invalid `due` date) is surfaced as an `Err` so the caller aborts
+/// the filing rather than silently dropping the value (VAL-CMD-032).
+pub(crate) fn new_issue_for(todo: &TodoItem, new_title: Option<&str>) -> Result<NewIssue, String> {
     let title = new_title
         .map(str::to_string)
         .filter(|t| !t.is_empty())
@@ -810,40 +841,58 @@ pub(crate) fn new_issue_for(todo: &TodoItem, new_title: Option<&str>) -> NewIssu
         properties: BTreeMap::new(),
     };
     fill_from_attributes(todo, &mut |key, value| {
-        apply_attribute_to_new_issue(&mut new, key, value);
-    });
-    new
+        apply_attribute_to_new_issue(&mut new, key, value)
+    })?;
+    Ok(new)
 }
 
 /// Builds an [`IssuePatch`] from a TODO's attributes, optionally setting the
-/// title.
-fn issue_patch_from_attributes(todo: &TodoItem, title: Option<String>) -> IssuePatch {
+/// title. A malformed attribute is surfaced as an `Err` so the caller aborts
+/// the patch rather than silently dropping the value (VAL-CMD-032).
+fn issue_patch_from_attributes(
+    todo: &TodoItem,
+    title: Option<String>,
+) -> Result<IssuePatch, String> {
     let mut patch = IssuePatch {
         title,
         ..IssuePatch::default()
     };
     fill_from_attributes(todo, &mut |key, value| {
-        apply_attribute_to_patch(&mut patch, key, value);
-    });
-    patch
+        apply_attribute_to_patch(&mut patch, key, value)
+    })?;
+    Ok(patch)
 }
 
 /// Iterates a TODO's attributes and calls `sink` for each recognized one.
-fn fill_from_attributes(todo: &TodoItem, sink: &mut impl FnMut(&str, &TodoAttributeValue)) {
+///
+/// If `sink` returns an error (a malformed attribute), iteration stops and the
+/// error is propagated to the caller (VAL-CMD-032).
+fn fill_from_attributes(
+    todo: &TodoItem,
+    sink: &mut impl FnMut(&str, &TodoAttributeValue) -> Result<(), String>,
+) -> Result<(), String> {
     let Some(attrs) = todo.attributes.as_ref() else {
-        return;
+        return Ok(());
     };
     // Deterministic order.
     let mut keys: Vec<&String> = attrs.keys().collect();
     keys.sort();
     for key in keys {
         let value = attrs.get(key).expect("key came from the same map");
-        sink(key, value);
+        sink(key, value)?;
     }
+    Ok(())
 }
 
 /// Applies one attribute to a [`NewIssue`] being built.
-fn apply_attribute_to_new_issue(new: &mut NewIssue, key: &str, value: &TodoAttributeValue) {
+///
+/// Returns an error message when the attribute is malformed (e.g. an invalid
+/// `due` date) so the caller can abort the filing (VAL-CMD-032).
+fn apply_attribute_to_new_issue(
+    new: &mut NewIssue,
+    key: &str,
+    value: &TodoAttributeValue,
+) -> Result<(), String> {
     match (key, value) {
         ("labels", TodoAttributeValue::List(items)) => new.labels = items.clone(),
         ("labels", TodoAttributeValue::Text(single)) => new.labels = vec![single.clone()],
@@ -851,9 +900,7 @@ fn apply_attribute_to_new_issue(new: &mut NewIssue, key: &str, value: &TodoAttri
             new.assignee = Some(value.trim_start_matches('@').to_string());
         }
         ("due", TodoAttributeValue::Text(value)) => {
-            if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-                new.due = Some(date);
-            }
+            new.due = Some(parse_due_date(value)?);
         }
         ("status", TodoAttributeValue::Text(value)) => {
             new.properties.insert("status".to_string(), value.clone());
@@ -869,10 +916,18 @@ fn apply_attribute_to_new_issue(new: &mut NewIssue, key: &str, value: &TodoAttri
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Applies one attribute to an [`IssuePatch`] being built.
-fn apply_attribute_to_patch(patch: &mut IssuePatch, key: &str, value: &TodoAttributeValue) {
+///
+/// Returns an error message when the attribute is malformed (e.g. an invalid
+/// `due` date) so the caller can abort the patch (VAL-CMD-032).
+fn apply_attribute_to_patch(
+    patch: &mut IssuePatch,
+    key: &str,
+    value: &TodoAttributeValue,
+) -> Result<(), String> {
     match (key, value) {
         ("labels", TodoAttributeValue::List(items)) => patch.labels = Some(items.clone()),
         ("labels", TodoAttributeValue::Text(single)) => patch.labels = Some(vec![single.clone()]),
@@ -880,9 +935,7 @@ fn apply_attribute_to_patch(patch: &mut IssuePatch, key: &str, value: &TodoAttri
             patch.assignee = Some(value.trim_start_matches('@').to_string());
         }
         ("due", TodoAttributeValue::Text(value)) => {
-            if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-                patch.due = Some(date);
-            }
+            patch.due = Some(parse_due_date(value)?);
         }
         ("status", TodoAttributeValue::Text(value)) => patch.status = Some(value.clone()),
         (key, TodoAttributeValue::Text(value)) if key.starts_with("prop.") => {
@@ -893,6 +946,16 @@ fn apply_attribute_to_patch(patch: &mut IssuePatch, key: &str, value: &TodoAttri
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// Parses a `due` attribute value as `YYYY-MM-DD`, surfacing a malformed-
+/// attribute error on failure instead of silently dropping the value
+/// (VAL-CMD-032).
+fn parse_due_date(value: &str) -> Result<NaiveDate, String> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| {
+        format!("malformed attribute: invalid due date '{value}' (expected YYYY-MM-DD)")
+    })
 }
 
 #[cfg(test)]
@@ -1752,5 +1815,139 @@ mod tests {
     async fn not_found_typed_error_surfaces() {
         let err = ProviderError::NotFound("TASK-1".into());
         assert!(err.is_not_found());
+    }
+
+    /// VAL-CMD-032: an invalid `due` date on a `new` TODO surfaces an
+    /// `Action::Error` mentioning the bad value instead of a `Create` with
+    /// the due silently dropped.
+    #[tokio::test]
+    async fn invalid_due_date_on_new_ref_surfaces_error() {
+        let registry = mock_registry_with(MockProvider::new("mock"));
+        let todo = todo_at("src/lib.rs", 3, "// TODO(new, due=not-a-date): fix");
+        let plan = reconcile(
+            &[todo],
+            &registry,
+            &StateFile::new(),
+            &policy(),
+            Approval::NonInteractive,
+        )
+        .await;
+        // No Create action is planned for the malformed TODO.
+        assert!(
+            plan.actions
+                .iter()
+                .all(|a| !matches!(a, Action::Create { .. })),
+            "malformed due date must not produce a Create: {:#?}",
+            plan.actions
+        );
+        let error = plan
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Error { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("an Error action is surfaced");
+        assert!(
+            error.contains("invalid due date"),
+            "error should mention the invalid due date: {error}"
+        );
+        assert!(
+            error.contains("not-a-date"),
+            "error should quote the offending value: {error}"
+        );
+    }
+
+    /// VAL-CMD-032: an invalid `due` date on an untracked TODO under
+    /// `create_on_missing` surfaces an `Action::Error` instead of a `Create`.
+    #[tokio::test]
+    async fn invalid_due_date_on_untracked_surfaces_error() {
+        let registry = mock_registry_with(MockProvider::new("mock"));
+        // `alice` is not a valid tracker id → untracked, with a `due` attr.
+        let todo = todo_at("src/lib.rs", 3, "// TODO(alice, due=not-a-date): fix");
+        let mut p = policy();
+        p.create_on_missing = true;
+        let plan = reconcile(
+            &[todo],
+            &registry,
+            &StateFile::new(),
+            &p,
+            Approval::NonInteractive,
+        )
+        .await;
+        assert!(
+            plan.actions
+                .iter()
+                .all(|a| !matches!(a, Action::Create { .. })),
+            "malformed due date must not produce a Create: {:#?}",
+            plan.actions
+        );
+        let error = plan
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Error { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("an Error action is surfaced");
+        assert!(error.contains("invalid due date"), "error: {error}");
+        assert!(error.contains("not-a-date"), "error: {error}");
+    }
+
+    /// VAL-CMD-032: an invalid `due` date on a tracked TODO whose text drifted
+    /// surfaces an `Action::Error` instead of an `UpdateIssue` patch with the
+    /// due silently dropped.
+    #[tokio::test]
+    async fn invalid_due_date_on_patch_surfaces_error() {
+        let provider =
+            MockProvider::with_issues("mock", vec![issue("TASK-1", "old", IssueState::Open)]);
+        let registry = mock_registry_with(provider);
+        let todo = todo_at("src/lib.rs", 3, "// TODO(TASK-1, due=not-a-date): new");
+        let mut p = policy();
+        p.update_from = UpdateFrom::Comment;
+        let plan = reconcile(
+            &[todo],
+            &registry,
+            &state_with("TASK-1", Some("old"), Some("old")),
+            &p,
+            Approval::NonInteractive,
+        )
+        .await;
+        assert!(
+            plan.actions
+                .iter()
+                .all(|a| !matches!(a, Action::UpdateIssue { .. })),
+            "malformed due date must not produce an UpdateIssue: {:#?}",
+            plan.actions
+        );
+        let error = plan
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Error { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("an Error action is surfaced");
+        assert!(error.contains("invalid due date"), "error: {error}");
+        assert!(error.contains("not-a-date"), "error: {error}");
+    }
+
+    /// VAL-CMD-032: `new_issue_for` returns an error for a bad due date and
+    /// the error message is actionable.
+    #[test]
+    fn new_issue_for_invalid_due_date_returns_error() {
+        let todo = todo_at("src/lib.rs", 3, "// TODO(new, due=2025-13-40): fix");
+        let err = new_issue_for(&todo, None).expect_err("bad due date should error");
+        assert!(err.contains("invalid due date"), "err: {err}");
+        assert!(err.contains("2025-13-40"), "err: {err}");
+    }
+
+    /// VAL-CMD-032: `new_issue_for` accepts a valid due date (regression guard
+    /// so the new error path does not reject well-formed values).
+    #[test]
+    fn new_issue_for_valid_due_date_is_ok() {
+        let todo = todo_at("src/lib.rs", 3, "// TODO(new, due=2025-09-01): fix");
+        let new = new_issue_for(&todo, None).expect("valid due date should parse");
+        assert_eq!(new.due, Some(NaiveDate::from_ymd_opt(2025, 9, 1).unwrap()));
     }
 }

@@ -419,7 +419,19 @@ pub async fn run_file<R: ?Sized + AsyncBufRead + Unpin>(
             continue;
         }
 
-        let mut new_issue = reconciler::new_issue_for(todo, new_title.as_deref());
+        // VAL-CMD-032: a malformed attribute (e.g. an invalid due date)
+        // aborts the filing for this TODO instead of being silently dropped.
+        let mut new_issue = match reconciler::new_issue_for(todo, new_title.as_deref()) {
+            Ok(issue) => issue,
+            Err(error) => {
+                errors.push(FileError {
+                    file: todo.file_path.clone(),
+                    line: todo.line_number,
+                    error,
+                });
+                continue;
+            }
+        };
         // The `--db` flag overrides any `db` attribute on the TODO.
         if let Some(db) = input.db {
             new_issue

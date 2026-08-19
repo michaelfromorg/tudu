@@ -389,6 +389,142 @@ fn sync_missing_path_exits_nonzero() {
     );
 }
 
+/// VAL-CMD-032: `tudu file` with an invalid `due` date exits non-zero and
+/// surfaces a diagnostic mentioning the invalid due date, without creating
+/// a partial issue.
+#[test]
+fn file_invalid_due_date_exits_nonzero() {
+    let tree = TempTree::new("file-bad-due");
+    tree.write(
+        ".tudu.yaml",
+        "notion:\n  databases:\n    tasks:\n      database_id: aaa\n      prefix: TASK\n  default_database: tasks\n  token: secret\n",
+    );
+    let body = "// TODO(new, due=not-a-date): fix the scheduler\n";
+    tree.write("lib.rs", body);
+
+    let mut command = Command::cargo_bin("tudu").unwrap();
+    command.args(["file", "--apply"]);
+    command.arg(tree.path());
+    let output = command.output().unwrap();
+    assert!(
+        !output.status.success(),
+        "invalid due date should exit non-zero"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("invalid due date") && combined.contains("not-a-date"),
+        "output should mention the invalid due date: {combined}"
+    );
+    // Source unchanged — no issue was created.
+    assert_eq!(
+        std::fs::read_to_string(tree.join("lib.rs")).unwrap(),
+        body,
+        "no file should be modified for an invalid due date"
+    );
+}
+
+/// VAL-CMD-032: `tudu file` dry-run with an invalid `due` date also exits
+/// non-zero (the malformed attribute is detected before any provider call).
+#[test]
+fn file_invalid_due_date_dry_run_exits_nonzero() {
+    let tree = TempTree::new("file-bad-due-dry");
+    tree.write(
+        ".tudu.yaml",
+        "notion:\n  databases:\n    tasks:\n      database_id: aaa\n      prefix: TASK\n  default_database: tasks\n  token: secret\n",
+    );
+    let body = "// TODO(new, due=2025-13-40): fix the scheduler\n";
+    tree.write("lib.rs", body);
+
+    let mut command = Command::cargo_bin("tudu").unwrap();
+    command.args(["file"]);
+    command.arg(tree.path());
+    let output = command.output().unwrap();
+    assert!(
+        !output.status.success(),
+        "invalid due date should exit non-zero even in dry-run"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("invalid due date"),
+        "output should mention the invalid due date: {combined}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("lib.rs")).unwrap(),
+        body,
+        "dry-run must not modify source files"
+    );
+}
+
+/// VAL-CMD-032: `tudu sync` with an invalid `due` date in a TODO that would be
+/// filed (a `new` ref) exits non-zero and surfaces a diagnostic mentioning
+/// the invalid due date.
+#[test]
+fn sync_invalid_due_date_exits_nonzero() {
+    let tree = TempTree::new("sync-bad-due");
+    tree.write(".tudu.yaml", "mode: sync\n");
+    let body = "// TODO(new, due=not-a-date): fix the scheduler\n";
+    tree.write("lib.rs", body);
+
+    let mut command = Command::cargo_bin("tudu").unwrap();
+    command.args(["sync", "--apply"]);
+    command.arg(tree.path());
+    let output = command.output().unwrap();
+    assert!(
+        !output.status.success(),
+        "invalid due date should exit non-zero"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("invalid due date") && combined.contains("not-a-date"),
+        "output should mention the invalid due date: {combined}"
+    );
+    // Source unchanged — no issue was created.
+    assert_eq!(
+        std::fs::read_to_string(tree.join("lib.rs")).unwrap(),
+        body,
+        "no file should be modified for an invalid due date"
+    );
+}
+
+/// VAL-CMD-032: `tudu sync` JSON output records the malformed-attribute
+/// error for an invalid `due` date.
+#[test]
+fn sync_invalid_due_date_json_error() {
+    let tree = TempTree::new("sync-bad-due-json");
+    tree.write(".tudu.yaml", "mode: sync\n");
+    tree.write(
+        "lib.rs",
+        "// TODO(new, due=not-a-date): fix the scheduler\n",
+    );
+
+    let mut command = Command::cargo_bin("tudu").unwrap();
+    command.args(["sync", "--format", "json"]);
+    command.arg(tree.path());
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let records: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is valid JSON");
+    let array = records.as_array().expect("JSON output is an array");
+    let error_record = array
+        .iter()
+        .find(|r| r["type"] == "error" || r["action"] == "error")
+        .expect("an error record is present");
+    let message = error_record["message"]
+        .as_str()
+        .expect("error record has a message");
+    assert!(
+        message.contains("invalid due date") && message.contains("not-a-date"),
+        "error message should mention the invalid due date: {message}"
+    );
+}
+
 /// `tudu sync --verbose` does not print secrets.
 #[test]
 fn sync_verbose_no_secrets() {
