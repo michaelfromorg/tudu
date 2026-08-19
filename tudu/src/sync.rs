@@ -2,7 +2,7 @@
 //!
 //! [`run_sync`] is the library-level entry point the `tudu sync`/`tudu file`
 //! CLI commands build on, and the surface the end-to-end flows (create, close,
-//! annotate) are tested against with a [`MockProvider`]. It never reaches the
+//! annotate) are tested against with a `MockProvider`. It never reaches the
 //! network on its own: every provider call goes through the
 //! [`ProviderRegistry`] the caller assembles.
 //!

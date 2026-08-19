@@ -1,19 +1,156 @@
-# .tudu.yaml example
+# .tudu.yaml — example configuration for tudu.
+#
+# This file is optional: `tudu scan` works without it (it just reports TODOs
+# without validating them against a tracker). Copy it to your repository root
+# and edit it to enable validation and sync.
+#
+# Every field below has a default; uncomment only what you need.
+
+# Repository origin, used to resolve project-local shorthand references such as
+# `#1234`. When omitted, tudu tries to derive it from the git remote.
+origin: github.com/org/repo
+
+# The tracker that unqualified shorthand references (e.g. `TASK-123`) resolve
+# to. One of: notion | github | gitlab | jira | linear
+issue_tracker: notion
+
+# What tudu does with the TODOs it finds.
+#   validate — read-only; report drift and exit non-zero on problems (default)
+#   sync     — reconcile TODOs with the tracker (writes still need --apply)
+mode: validate
+
 scan:
-  # ignore specific paths; alternative to `.tuduignore`
+  # Extra ignore globs, applied on top of .gitignore and .tuduignore.
   ignore:
     - target/
     - node_modules/
-  # include specific paths
+    - vendor/**
+    - "**/*.generated.rs"
+  # Optional allowlist. When non-empty, only files matching at least one pattern
+  # are scanned (ignored files stay excluded even if they match an include).
   include:
     - "**/*"
+  # When true, marker matching (TODO/FIXME) and extension lookup ignore case.
   match_case_insensitive: false
-mode: validate  # validate | sync
+
+# ---------------------------------------------------------------------------
+# Providers
+#
+# Two equivalent spellings are accepted:
+#
+#   shorthand:   one top-level key per provider kind (notion:, github:, ...)
+#   tagged map:  a single `providers:` map of named providers with a `type`.
+#
+# The tagged form is shown below because it scales to multiple providers of the
+# same kind and keeps everything in one place. Use whichever you prefer.
+# ---------------------------------------------------------------------------
+
 providers:
+  # ----- Notion (multi-database) -----------------------------------------
+  # Reference forms: TASK-123, BUG-456 (routed by prefix), nt:PAGE_ID
+  # Token: NOTION_TOKEN environment variable (recommended) or `token:` below.
   notion:
-    type: "notion"
-    # token: should come from env var NOTION_TOKEN
-    database_id: "25dc4188fa0e806c9dd1f4e7327751c5"
+    type: notion
+    databases:
+      tasks:
+        database_id: "25dc4188fa0e806c9dd1f4e7327751c5"
+        prefix: TASK
+        id_property: ID
+        title_property: Name
+        status_property: Status
+        labels_property: Labels
+        assignee_property: Assignee
+        assignee_property_type: people # people | rich_text
+        due_property: Due
+        priority_property: Priority
+        done_statuses: ["Done", "Resolved"]
+      bugs:
+        database_id: "26dc4188fa0e806c9dd1f4e7327751c6"
+        prefix: BUG
+        id_property: ID
+        title_property: Name
+        status_property: State
+        labels_property: Tags
+        assignee_property: Owner
+        assignee_property_type: rich_text
+        done_statuses: ["Fixed", "Won't Fix", "Closed"]
+    # Database used by `tudu file` when --db is omitted.
+    default_database: tasks
+
+  # ----- GitHub -----------------------------------------------------------
+  # Reference forms: gh:org/repo#1234, #1234 (shorthand via origin)
+  # Token: GITHUB_TOKEN environment variable (recommended) or `token:` below.
+  github:
+    type: github
+    owner: org
+    repo: repo
+
+  # ----- GitLab -----------------------------------------------------------
+  # Reference forms: gl:group/proj#77, #77 (shorthand via origin)
+  # Token: GITLAB_TOKEN environment variable (recommended) or `token:` below.
+  gitlab:
+    type: gitlab
+    project: group/proj # numeric project ID or "group/project" path
+
+  # ----- Jira -------------------------------------------------------------
+  # Reference forms: jira:PROJ-456, PROJ-456 (shorthand via issue_tracker)
+  # Auth: basic auth with email + API token.
+  # Token: JIRA_API_TOKEN env var (recommended); email: JIRA_EMAIL env var.
+  jira:
+    type: jira
+    server: "https://example.atlassian.net"
+    project: PROJ
+    # email: alice@example.com   # or set JIRA_EMAIL
+
+  # ----- Linear -----------------------------------------------------------
+  # Reference forms: lin:LIN-123, LIN-123 (shorthand via issue_tracker)
+  # Token: LINEAR_API_KEY environment variable (recommended) or `token:` below.
+  linear:
+    type: linear
+    team: ENG # team key used when creating issues
+
+# ---------------------------------------------------------------------------
+# Sync policy (used by `tudu sync` and `tudu file`)
+# ---------------------------------------------------------------------------
+sync:
+  # Which side of a TODO/issue pair may be written to.
+  #   one_way — code is the source of truth; only the tracker is written (default)
+  #   bidir   — both the code comment and the tracker may be updated
+  default_direction: one_way
+  # When true, tracked TODOs with no matching issue create one.
+  create_on_missing: false
+  # What happens to an issue whose TODO was deleted: ask | never | always
+  close_on_todo_delete: ask
+  # Where TODO text updates come from: none | issue | comment
+  update_from: none
+  # What to do with a TODO whose issue is closed: annotate | remove
+  closed_issue_action: annotate
+  # Directory that generated .diff patches are written to.
+  patch_dir: .tudu/patches
+  # Location of the incremental state file.
+  state_file: .tudu/state.json
+  # Number of context lines hashed on each side of a TODO anchor.
+  anchor_context_lines: 3
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+auth:
+  # none — no authentication (public trackers or offline use)
+  # apitoken — API token from config, environment, or the token cache (default)
+  type: apitoken
+  # On-disk token cache, created with 0600 permissions.
+  tokens_cache: ~/.tudu/authtokens.yaml
+  # Free-form provider options, e.g. username for Jira.
+  options:
+    username: alice@example.com
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
 output:
-  format: standard  # standard | json
-  verbose: false 
+  # standard — human-readable output (default)
+  # json     — machine-readable JSON, suitable for CI consumption
+  format: standard
+  # Print per-TODO details (reference, attributes, full line content).
+  verbose: false

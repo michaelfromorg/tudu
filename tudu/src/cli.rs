@@ -53,7 +53,7 @@ pub struct ScanArgs {
     #[arg(long, value_name = "FORMAT")]
     pub format: Option<String>,
 
-    /// Configuration file to use (defaults to <basepath>/.tudu.yaml).
+    /// Configuration file to use (defaults to `<basepath>`/.tudu.yaml).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
@@ -96,7 +96,7 @@ pub struct SyncArgs {
     #[arg(long, value_name = "FORMAT")]
     pub format: Option<String>,
 
-    /// Configuration file to use (defaults to <basepath>/.tudu.yaml).
+    /// Configuration file to use (defaults to `<basepath>`/.tudu.yaml).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
@@ -134,7 +134,7 @@ pub struct FileArgs {
     #[arg(long, value_name = "FORMAT")]
     pub format: Option<String>,
 
-    /// Configuration file to use (defaults to <basepath>/.tudu.yaml).
+    /// Configuration file to use (defaults to `<basepath>`/.tudu.yaml).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
@@ -162,7 +162,7 @@ pub struct LinkArgs {
     #[arg(value_name = "TEXT")]
     pub text: String,
 
-    /// Configuration file to use (defaults to <basepath>/.tudu.yaml).
+    /// Configuration file to use (defaults to `<basepath>`/.tudu.yaml).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
@@ -191,7 +191,7 @@ pub struct StatusArgs {
     #[arg(short, long)]
     pub verbose: bool,
 
-    /// Configuration file to use (defaults to <basepath>/.tudu.yaml).
+    /// Configuration file to use (defaults to `<basepath>`/.tudu.yaml).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
