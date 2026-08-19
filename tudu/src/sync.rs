@@ -238,6 +238,12 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
         .unwrap_or_default()
     };
 
+    // Record a content hash for every file holding a TODO so the next run can
+    // skip unchanged files during incremental scanning (VAL-CROSS-041).
+    for (file, content) in input.contents {
+        new_state.record_file_hash(&file.to_string_lossy(), content);
+    }
+
     SyncResult {
         plan,
         writes,

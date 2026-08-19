@@ -78,6 +78,16 @@ pub struct SyncArgs {
     #[arg(long)]
     pub apply: bool,
 
+    /// Where TODO text updates come from: none, issue, or comment (overrides
+    /// config `sync.update_from`).
+    #[arg(long, value_name = "SOURCE")]
+    pub update_from: Option<String>,
+
+    /// What happens to an issue whose TODO was deleted: ask, never, or always
+    /// (overrides config `sync.close_on_todo_delete`).
+    #[arg(long, value_name = "POLICY")]
+    pub close_on_todo_delete: Option<String>,
+
     /// Show verbose output (per-file/provider planning details).
     #[arg(short, long)]
     pub verbose: bool,
@@ -271,6 +281,25 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
 
     let validation = validate_against_providers(&config, &todos).await;
 
+    // In sync mode, scan persists the per-TODO state (anchors, file hashes) so
+    // subsequent runs can relocate TODOs and skip unchanged files. State is
+    // loaded first so anchors can be relocated; a corrupt or version-mismatched
+    // state is discarded with a warning rather than aborting the scan
+    // (VAL-CROSS-040, VAL-CROSS-042, VAL-CROSS-044).
+    let state_path = resolve_state_path(&config, &basepath);
+    let state = match crate::state::StateFile::load(&state_path) {
+        Ok(Some(state)) => state,
+        Ok(None) => crate::state::StateFile::new(),
+        Err(error) => {
+            tracing::warn!(
+                path = %state_path.display(),
+                error = %error,
+                "discarding unreadable state; performing a cold scan"
+            );
+            crate::state::StateFile::new()
+        }
+    };
+
     let report = output::render_report_with_basepath(
         &todos,
         &validation,
@@ -280,6 +309,53 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
         basepath_for_report(args, &basepath),
     )?;
     print!("{report}");
+
+    // Persist updated state in sync mode. Scan never edits source files; only
+    // `.tudu/state.json` is written, which is tudu's own state, not a source
+    // file (VAL-CROSS-070).
+    if matches!(config.mode, crate::config::Mode::Sync) {
+        let contents = read_file_contents(&todos);
+        let mut new_state = state;
+        for todo in &todos {
+            // Record a content hash for every file holding a TODO so the next
+            // run can skip unchanged files (VAL-CROSS-041).
+            let file_str = todo.file_path.to_string_lossy().to_string();
+            if let Some(content) = contents.get(&todo.file_path) {
+                new_state.record_file_hash(&file_str, content);
+            }
+            // Upsert a state entry for each tracked TODO with its current
+            // anchor so relocation updates the stored line (VAL-CROSS-042).
+            if let Some(reference) = todo.issue_ref() {
+                let content = contents
+                    .get(&todo.file_path)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let anchor = crate::anchor::Anchor::compute(
+                    content,
+                    todo.line_number,
+                    config.sync.anchor_context_lines,
+                );
+                new_state.upsert(crate::state::TodoEntry {
+                    file: file_str,
+                    line: todo.line_number,
+                    reference: reference.to_string(),
+                    anchor: crate::state::AnchorEntry::from_anchor(anchor),
+                    etag: None,
+                    last_seen: chrono::Utc::now().to_rfc3339(),
+                    last_todo_text: Some(todo.comment_text.clone()),
+                    last_issue_title: None,
+                });
+            }
+        }
+        // Best-effort: a state write failure must not mask scan findings.
+        if let Err(error) = new_state.save(&state_path) {
+            tracing::warn!(
+                path = %state_path.display(),
+                error = %error,
+                "failed to persist scan state"
+            );
+        }
+    }
 
     let has_malformed = todos.iter().any(|todo| todo.is_malformed());
     if has_malformed || !validation.is_empty() {
@@ -323,11 +399,24 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
     let apply = args.apply && !args.dry_run;
     let approval = crate::reconciler::Approval::NonInteractive;
 
+    // CLI flags override the configured reconciliation policy.
+    let mut policy = config.sync.clone();
+    if let Some(value) = &args.update_from {
+        policy.update_from = value
+            .parse()
+            .map_err(|err: TuduError| anyhow::anyhow!("invalid --update-from value: {err}"))?;
+    }
+    if let Some(value) = &args.close_on_todo_delete {
+        policy.close_on_todo_delete = value.parse().map_err(|err: TuduError| {
+            anyhow::anyhow!("invalid --close-on-todo-delete value: {err}")
+        })?;
+    }
+
     let input = crate::sync::SyncInput {
         todos: &todos,
         registry: &registry,
         state: &state,
-        policy: &config.sync,
+        policy: &policy,
         contents: &contents,
         approval,
         apply,
@@ -347,7 +436,53 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
         return Err(anyhow::anyhow!("sync completed with {count} error(s)"));
     }
 
+    // CI gate semantics: a dry-run exits non-zero when drift is detected (any
+    // non-Noop action that a CI workflow would need to resolve), and an apply
+    // exits non-zero when a conflict could not be resolved automatically
+    // (VAL-CROSS-004, VAL-CROSS-020, VAL-CROSS-024, VAL-CROSS-025,
+    // VAL-CROSS-063).
+    if sync_has_unresolved_drift(&result.plan, apply) {
+        let drift = count_drift_actions(&result.plan);
+        return Err(anyhow::anyhow!(
+            "sync detected {drift} drift action(s) requiring resolution"
+        ));
+    }
+
     Ok(())
+}
+
+/// Whether the sync plan has drift that should gate the exit code.
+///
+/// In dry-run mode every non-Noop drift action (Create, Update, Annotate,
+/// Remove, Close, RewriteComment, Conflict, Error) gates the exit, because a
+/// CI workflow treats any pending change as a failure. `Decision` and
+/// `Warning` are informational and do not gate. In apply mode only `Conflict`
+/// gates (errors are already handled separately), because the other actions
+/// were applied successfully.
+fn sync_has_unresolved_drift(plan: &crate::reconciler::Plan, apply: bool) -> bool {
+    plan.actions.iter().any(|action| match action {
+        crate::reconciler::Action::Conflict { .. } => true,
+        crate::reconciler::Action::Error { .. } => true,
+        crate::reconciler::Action::Noop { .. }
+        | crate::reconciler::Action::Decision { .. }
+        | crate::reconciler::Action::Warning { .. } => false,
+        _ => !apply,
+    })
+}
+
+/// Counts the non-Noop drift actions in a plan (for diagnostics).
+fn count_drift_actions(plan: &crate::reconciler::Plan) -> usize {
+    plan.actions
+        .iter()
+        .filter(|action| {
+            !matches!(
+                action,
+                crate::reconciler::Action::Noop { .. }
+                    | crate::reconciler::Action::Decision { .. }
+                    | crate::reconciler::Action::Warning { .. }
+            )
+        })
+        .count()
 }
 
 // ---------------------------------------------------------------------------
@@ -651,12 +786,34 @@ pub fn resolve_verbose(args: &ScanArgs, config: &Config) -> bool {
 /// Validates tracked TODOs against the configured providers.
 ///
 /// Returns a list of validation entries for TODOs whose references could not be
-/// confirmed as open issues. When no providers are configured, tracked TODOs
-/// are reported as unvalidated (the list is empty).
+/// confirmed as open issues. When no providers are configured but tracked
+/// TODOs exist, each tracked TODO is reported as unvalidated so a CI gate
+/// fails loudly instead of silently passing (VAL-CROSS-002).
 async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<ValidationEntry> {
     let tracked: Vec<&TodoItem> = todos.iter().filter(|todo| todo.is_tracked()).collect();
-    if tracked.is_empty() || config.providers.is_empty() {
+    if tracked.is_empty() {
         return Vec::new();
+    }
+    if config.providers.is_empty() {
+        // Tracked TODOs cannot be validated without a provider. In sync mode
+        // this is a gate failure (VAL-CROSS-002); in validate mode the TODOs
+        // are simply listed without provider errors (VAL-SCANCMD-026).
+        if !matches!(config.mode, crate::config::Mode::Sync) {
+            return Vec::new();
+        }
+        return tracked
+            .iter()
+            .map(|todo| ValidationEntry {
+                kind: ValidationKind::ProviderError(
+                    "unvalidated — no provider configured".to_string(),
+                ),
+                file: todo.file_path.clone(),
+                line: todo.line_number,
+                reference: todo.issue_ref().unwrap_or("").to_string(),
+                content: todo.line_content.clone(),
+                provider: "configuration".to_string(),
+            })
+            .collect();
     }
 
     let registry = match build_validation_registry(config) {
@@ -725,17 +882,48 @@ async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<
                 }
             },
             Route::MissingProvider(kind) => {
-                tracing::debug!(
-                    reference,
-                    provider_kind = kind.as_str(),
-                    "no provider configured for reference; skipping validation"
-                );
+                // A qualified reference (e.g. `lin:LIN-1`) whose provider kind
+                // is not configured is a validation error: the TODO claims a
+                // tracker tudu cannot reach (VAL-CROSS-033).
+                entries.push(ValidationEntry {
+                    kind: ValidationKind::ProviderError(format!(
+                        "no {kind} provider configured for '{reference}'"
+                    )),
+                    file: todo.file_path.clone(),
+                    line: todo.line_number,
+                    reference: reference.to_string(),
+                    content: todo.line_content.clone(),
+                    provider: kind.as_str().to_string(),
+                });
             }
-            Route::UnknownPrefix(_) | Route::Unroutable => {
-                // A reference we can't route is left unvalidated rather than
-                // reported as an error: the full multi-provider integration
-                // (m2-linear-integration) decides how to surface these.
-                tracing::debug!(reference, "unroutable reference; skipping validation");
+            Route::UnknownPrefix(prefix) => {
+                // A shorthand reference whose prefix no configured provider
+                // claims cannot be routed; surface it so the user fixes the
+                // ref or configures a provider (VAL-CROSS-033).
+                entries.push(ValidationEntry {
+                    kind: ValidationKind::ProviderError(format!(
+                        "no provider matches the '{prefix}' prefix for '{reference}'"
+                    )),
+                    file: todo.file_path.clone(),
+                    line: todo.line_number,
+                    reference: reference.to_string(),
+                    content: todo.line_content.clone(),
+                    provider: "routing".to_string(),
+                });
+            }
+            Route::Unroutable => {
+                // A tracked reference that cannot be classified at all is a
+                // validation error rather than a silent skip (VAL-CROSS-033).
+                entries.push(ValidationEntry {
+                    kind: ValidationKind::ProviderError(format!(
+                        "cannot route reference '{reference}'"
+                    )),
+                    file: todo.file_path.clone(),
+                    line: todo.line_number,
+                    reference: reference.to_string(),
+                    content: todo.line_content.clone(),
+                    provider: "routing".to_string(),
+                });
             }
         }
     }
