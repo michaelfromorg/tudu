@@ -10,10 +10,11 @@ use crate::error::TuduError;
 use crate::output::{self, ValidationEntry, ValidationKind};
 use crate::parser::TodoItem;
 use crate::providers::{
-    GithubProvider, GitlabProvider, JiraProvider, LinearProvider, NotionProvider, ProviderEntry,
-    ProviderRegistry, Route,
+    FetchOutcome, GithubProvider, GitlabProvider, JiraProvider, LinearProvider, NotionProvider,
+    ProviderEntry, ProviderRegistry, Route,
 };
 use crate::scanner;
+use crate::state::StateFile;
 
 /// Keep TODO comments in sync with your issue tracker.
 #[derive(Parser, Debug)]
@@ -279,13 +280,12 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
     let todos = scanner::scan_path_with(&scan_path, &options)
         .with_context(|| format!("failed to scan '{}'", scan_path.display()))?;
 
-    let validation = validate_against_providers(&config, &todos).await;
-
     // In sync mode, scan persists the per-TODO state (anchors, file hashes) so
     // subsequent runs can relocate TODOs and skip unchanged files. State is
-    // loaded first so anchors can be relocated; a corrupt or version-mismatched
-    // state is discarded with a warning rather than aborting the scan
-    // (VAL-CROSS-040, VAL-CROSS-042, VAL-CROSS-044).
+    // loaded before validation so the fetch can be conditional on the cached
+    // provider metadata (ETag/Last-Modified) (VAL-CROSS-043). A corrupt or
+    // version-mismatched state is discarded with a warning rather than
+    // aborting the scan (VAL-CROSS-040, VAL-CROSS-042, VAL-CROSS-044).
     let state_path = resolve_state_path(&config, &basepath);
     let state = match crate::state::StateFile::load(&state_path) {
         Ok(Some(state)) => state,
@@ -299,6 +299,16 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
             crate::state::StateFile::new()
         }
     };
+
+    // Validate tracked TODOs, issuing conditional fetches when state has
+    // cached ETag/Last-Modified metadata. The returned `cache` carries the
+    // fresh metadata to persist for the next run (VAL-CROSS-043).
+    let validation_state = if matches!(config.mode, crate::config::Mode::Sync) {
+        Some(&state)
+    } else {
+        None
+    };
+    let (validation, cache) = validate_against_providers(&config, &todos, validation_state).await;
 
     let report = output::render_report_with_basepath(
         &todos,
@@ -340,7 +350,14 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
                     line: todo.line_number,
                     reference: reference.to_string(),
                     anchor: crate::state::AnchorEntry::from_anchor(anchor),
-                    etag: None,
+                    etag: cache
+                        .iter()
+                        .find(|c| c.reference == reference)
+                        .and_then(|c| c.etag.clone()),
+                    last_modified: cache
+                        .iter()
+                        .find(|c| c.reference == reference)
+                        .and_then(|c| c.last_modified.clone()),
                     last_seen: chrono::Utc::now().to_rfc3339(),
                     last_todo_text: Some(todo.comment_text.clone()),
                     last_issue_title: None,
@@ -788,32 +805,64 @@ pub fn resolve_verbose(args: &ScanArgs, config: &Config) -> bool {
 /// Returns a list of validation entries for TODOs whose references could not be
 /// confirmed as open issues. When no providers are configured but tracked
 /// TODOs exist, each tracked TODO is reported as unvalidated so a CI gate
+/// Provider caching metadata returned by validation, to be persisted in
+/// `state.json` for the next run's conditional requests
+/// (VAL-CROSS-043). `etag` and `last_modified` are the response headers the
+/// tracker returned (if any); when the tracker answered `304 Not Modified`
+/// the entry repeats the previously stored values so the caller can keep
+/// them.
+#[derive(Debug, Clone, Default)]
+struct CacheMeta {
+    /// The issue reference the metadata applies to.
+    reference: String,
+    /// Response `ETag` header, when the tracker returned one.
+    etag: Option<String>,
+    /// Response `Last-Modified` header, when present.
+    last_modified: Option<String>,
+}
+
+/// Validates tracked TODO references against the configured providers.
+///
+/// When `state` is supplied, each fetch is issued conditionally using the
+/// `etag`/`last_modified` cached for that reference, so the tracker can
+/// answer `304 Not Modified` and skip the body transfer (VAL-CROSS-043).
+/// The returned [`CacheMeta`] entries carry the fresh caching headers to
+/// persist for the next run.
+///
+/// In sync mode with no providers configured, validation
 /// fails loudly instead of silently passing (VAL-CROSS-002).
-async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<ValidationEntry> {
+async fn validate_against_providers(
+    config: &Config,
+    todos: &[TodoItem],
+    state: Option<&StateFile>,
+) -> (Vec<ValidationEntry>, Vec<CacheMeta>) {
     let tracked: Vec<&TodoItem> = todos.iter().filter(|todo| todo.is_tracked()).collect();
     if tracked.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     if config.providers.is_empty() {
         // Tracked TODOs cannot be validated without a provider. In sync mode
         // this is a gate failure (VAL-CROSS-002); in validate mode the TODOs
         // are simply listed without provider errors (VAL-SCANCMD-026).
         if !matches!(config.mode, crate::config::Mode::Sync) {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        return tracked
-            .iter()
-            .map(|todo| ValidationEntry {
-                kind: ValidationKind::ProviderError(
-                    "unvalidated — no provider configured".to_string(),
-                ),
-                file: todo.file_path.clone(),
-                line: todo.line_number,
-                reference: todo.issue_ref().unwrap_or("").to_string(),
-                content: todo.line_content.clone(),
-                provider: "configuration".to_string(),
-            })
-            .collect();
+        return (
+            tracked
+                .iter()
+                .map(|todo| ValidationEntry {
+                    kind: ValidationKind::ProviderError(
+                        "unvalidated — no provider configured".to_string(),
+                    ),
+                    file: todo.file_path.clone(),
+                    line: todo.line_number,
+                    reference: todo.issue_ref().unwrap_or("").to_string(),
+                    content: todo.line_content.clone(),
+                    provider: "configuration".to_string(),
+                })
+                .collect(),
+            Vec::new(),
+        );
     }
 
     let registry = match build_validation_registry(config) {
@@ -821,36 +870,89 @@ async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<
         Err(error) => {
             // A provider failed to construct (missing token, bad config). Report
             // it against every tracked TODO so the user sees the failure.
-            return tracked
-                .iter()
-                .map(|todo| ValidationEntry {
-                    kind: ValidationKind::ProviderError(error.to_string()),
-                    file: todo.file_path.clone(),
-                    line: todo.line_number,
-                    reference: todo.issue_ref().unwrap_or("").to_string(),
-                    content: todo.line_content.clone(),
-                    provider: "configuration".to_string(),
-                })
-                .collect();
+            return (
+                tracked
+                    .iter()
+                    .map(|todo| ValidationEntry {
+                        kind: ValidationKind::ProviderError(error.to_string()),
+                        file: todo.file_path.clone(),
+                        line: todo.line_number,
+                        reference: todo.issue_ref().unwrap_or("").to_string(),
+                        content: todo.line_content.clone(),
+                        provider: "configuration".to_string(),
+                    })
+                    .collect(),
+                Vec::new(),
+            );
         }
     };
 
     if registry.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let mut entries = Vec::new();
+    let mut cache = Vec::new();
     for todo in &tracked {
         let Some(reference) = todo.issue_ref() else {
             continue;
         };
 
         match registry.route(reference) {
-            Route::Hit(entry) => match entry.provider.fetch(reference).await {
-                Ok(issue) => {
-                    if issue.state.is_closed() {
+            Route::Hit(entry) => {
+                // Look up cached provider metadata for this reference so the
+                // fetch can be conditional (VAL-CROSS-043).
+                let (cached_etag, cached_last_modified) = state
+                    .and_then(|s| s.find_by_ref(reference))
+                    .map(|e| (e.etag.clone(), e.last_modified.clone()))
+                    .unwrap_or((None, None));
+
+                match entry
+                    .provider
+                    .fetch_conditional(
+                        reference,
+                        cached_etag.as_deref(),
+                        cached_last_modified.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(FetchOutcome::NotModified) => {
+                        // The tracker says the issue is unchanged since the
+                        // last run, so it is still open and no body was
+                        // transferred. Keep the existing cache metadata.
+                        cache.push(CacheMeta {
+                            reference: reference.to_string(),
+                            etag: cached_etag.clone(),
+                            last_modified: cached_last_modified.clone(),
+                        });
+                        // Open issues are clean: no entry.
+                    }
+                    Ok(FetchOutcome::Updated {
+                        issue,
+                        etag,
+                        last_modified,
+                    }) => {
+                        // Record the fresh cache metadata for the next run.
+                        cache.push(CacheMeta {
+                            reference: reference.to_string(),
+                            etag,
+                            last_modified,
+                        });
+                        if issue.state.is_closed() {
+                            entries.push(ValidationEntry {
+                                kind: ValidationKind::Closed,
+                                file: todo.file_path.clone(),
+                                line: todo.line_number,
+                                reference: reference.to_string(),
+                                content: todo.line_content.clone(),
+                                provider: entry.name.clone(),
+                            });
+                        }
+                        // Open issues are clean: no entry.
+                    }
+                    Err(error) if error.is_not_found() => {
                         entries.push(ValidationEntry {
-                            kind: ValidationKind::Closed,
+                            kind: ValidationKind::NotFound,
                             file: todo.file_path.clone(),
                             line: todo.line_number,
                             reference: reference.to_string(),
@@ -858,29 +960,18 @@ async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<
                             provider: entry.name.clone(),
                         });
                     }
-                    // Open issues are clean: no entry.
+                    Err(error) => {
+                        entries.push(ValidationEntry {
+                            kind: ValidationKind::ProviderError(error.to_string()),
+                            file: todo.file_path.clone(),
+                            line: todo.line_number,
+                            reference: reference.to_string(),
+                            content: todo.line_content.clone(),
+                            provider: entry.name.clone(),
+                        });
+                    }
                 }
-                Err(error) if error.is_not_found() => {
-                    entries.push(ValidationEntry {
-                        kind: ValidationKind::NotFound,
-                        file: todo.file_path.clone(),
-                        line: todo.line_number,
-                        reference: reference.to_string(),
-                        content: todo.line_content.clone(),
-                        provider: entry.name.clone(),
-                    });
-                }
-                Err(error) => {
-                    entries.push(ValidationEntry {
-                        kind: ValidationKind::ProviderError(error.to_string()),
-                        file: todo.file_path.clone(),
-                        line: todo.line_number,
-                        reference: reference.to_string(),
-                        content: todo.line_content.clone(),
-                        provider: entry.name.clone(),
-                    });
-                }
-            },
+            }
             Route::MissingProvider(kind) => {
                 // A qualified reference (e.g. `lin:LIN-1`) whose provider kind
                 // is not configured is a validation error: the TODO claims a
@@ -928,7 +1019,7 @@ async fn validate_against_providers(config: &Config, todos: &[TodoItem]) -> Vec<
         }
     }
 
-    entries
+    (entries, cache)
 }
 
 /// Builds a validation registry from the configuration.

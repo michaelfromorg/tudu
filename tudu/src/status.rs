@@ -259,6 +259,7 @@ mod tests {
                 3,
             )),
             etag: None,
+            last_modified: None,
             last_seen: last_seen.to_string(),
             last_todo_text: Some("old".to_string()),
             last_issue_title: Some("old".to_string()),

@@ -171,6 +171,9 @@ pub struct TodoEntry {
     /// Provider caching ETag, when the provider returned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// Provider caching `Last-Modified` header, when the provider returned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
     /// ISO-8601 timestamp of the last run that observed this TODO.
     pub last_seen: String,
     /// Last observed TODO comment text, for conflict detection.
@@ -311,6 +314,7 @@ mod tests {
             reference: "TASK-1".to_string(),
             anchor: AnchorEntry::from_anchor(anchor),
             etag: None,
+            last_modified: None,
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("x".to_string()),
             last_issue_title: Some("x".to_string()),
@@ -344,6 +348,7 @@ mod tests {
             reference: "TASK-1".to_string(),
             anchor: AnchorEntry::from_anchor(Anchor::compute("a\nb\nc\n", 2, 3)),
             etag: Some("W/\"abc\"".to_string()),
+            last_modified: Some("Wed, 01 Jan 2025 00:00:00 GMT".to_string()),
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
@@ -358,6 +363,10 @@ mod tests {
 
         let entry = loaded.find("src/lib.rs", "TASK-1").expect("entry");
         assert_eq!(entry.etag.as_deref(), Some("W/\"abc\""));
+        assert_eq!(
+            entry.last_modified.as_deref(),
+            Some("Wed, 01 Jan 2025 00:00:00 GMT")
+        );
         assert_eq!(entry.last_seen, "2025-08-18T00:00:00Z");
     }
 
@@ -490,6 +499,7 @@ mod tests {
             reference: "TASK-1".to_string(),
             anchor: AnchorEntry::from_anchor(anchor),
             etag: None,
+            last_modified: None,
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
@@ -533,6 +543,7 @@ mod tests {
             reference: "TASK-1".to_string(),
             anchor: AnchorEntry::from_anchor(anchor),
             etag: None,
+            last_modified: None,
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
@@ -589,6 +600,7 @@ mod tests {
             reference: "TASK-1".to_string(),
             anchor: AnchorEntry::from_anchor(Anchor::compute("a\nb\nc\n", 2, 3)),
             etag: None,
+            last_modified: None,
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
@@ -613,6 +625,7 @@ mod tests {
             reference: "TASK-1".to_string(),
             anchor: AnchorEntry::from_anchor(Anchor::compute("a\nb\nc\n", 2, 3)),
             etag: None,
+            last_modified: None,
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("old text".to_string()),
             last_issue_title: Some("old title".to_string()),
@@ -661,6 +674,7 @@ mod tests {
             reference: "TASK-1".to_string(),
             anchor: AnchorEntry::from_anchor(anchor),
             etag: None,
+            last_modified: None,
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
@@ -698,6 +712,7 @@ mod tests {
             reference: "TASK-1".to_string(),
             anchor: anchor.clone(),
             etag: None,
+            last_modified: None,
             last_seen: "t1".to_string(),
             last_todo_text: None,
             last_issue_title: None,
@@ -708,6 +723,7 @@ mod tests {
             reference: "TASK-1".to_string(),
             anchor,
             etag: None,
+            last_modified: None,
             last_seen: "t2".to_string(),
             last_todo_text: None,
             last_issue_title: None,

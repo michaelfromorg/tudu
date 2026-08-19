@@ -201,6 +201,53 @@ pub enum CloseReason {
     Duplicate,
 }
 
+/// The result of a conditional fetch, used by
+/// [`super::IssueProvider::fetch_conditional`].
+///
+/// When the tracker answers `304 Not Modified`, the issue's state is unchanged
+/// since the last run and no body was transferred; the caller can reuse the
+/// previously observed state. When the tracker answers `200`, the fresh
+/// [`Issue`] is returned along with any new caching metadata (ETag,
+/// `Last-Modified`) the response carried, so the caller can persist it for
+/// the next conditional request.
+#[derive(Debug, Clone)]
+pub enum FetchOutcome {
+    /// The tracker reported the issue unchanged (HTTP `304`). The caller
+    /// reuses the last-known state and keeps the existing cache metadata.
+    NotModified,
+    /// The tracker returned a fresh representation. `etag` and
+    /// `last_modified` are the response's caching headers, when present.
+    /// The issue is boxed to keep the enum small (the `Issue` struct is
+    /// large enough that an unboxed variant would dominate the enum size).
+    Updated {
+        /// The freshly fetched issue.
+        issue: Box<Issue>,
+        /// The response `ETag` header, when the tracker returned one.
+        etag: Option<String>,
+        /// The response `Last-Modified` header, when present.
+        last_modified: Option<String>,
+    },
+}
+
+impl FetchOutcome {
+    /// The issue carried by an `Updated` outcome, or `None` for `NotModified`.
+    pub fn issue(&self) -> Option<&Issue> {
+        match self {
+            Self::Updated { issue, .. } => Some(issue),
+            Self::NotModified => None,
+        }
+    }
+
+    /// The owned issue carried by an `Updated` outcome, or `None` for
+    /// `NotModified`.
+    pub fn into_issue(self) -> Option<Issue> {
+        match self {
+            Self::Updated { issue, .. } => Some(*issue),
+            Self::NotModified => None,
+        }
+    }
+}
+
 /// Every failure mode a provider can report.
 ///
 /// This is the single error type of the [`super::IssueProvider`] trait, so

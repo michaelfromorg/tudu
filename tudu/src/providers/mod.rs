@@ -31,7 +31,9 @@ pub use mock::{MockCall, MockProvider};
 pub use notion::NotionProvider;
 pub use registry::{ProviderEntry, ProviderRegistry, Route};
 pub use tokens::{TokenCache, TokenCacheError};
-pub use types::{CloseReason, Issue, IssuePatch, IssueState, NewIssue, ProviderError};
+pub use types::{
+    CloseReason, FetchOutcome, Issue, IssuePatch, IssueState, NewIssue, ProviderError,
+};
 
 /// The behaviour every issue tracker integration must provide.
 ///
@@ -49,6 +51,31 @@ pub trait IssueProvider: Send + Sync {
     /// `id` is the form returned by [`Self::parse_ref`] (for example
     /// `TASK-123`, `gh:acme/app#42`, `PROJ-456`).
     async fn fetch(&self, id: &str) -> Result<Issue, ProviderError>;
+
+    /// Fetches the issue identified by `id`, sending conditional request
+    /// headers (`If-None-Match` / `If-Modified-Since`) derived from the
+    /// caller's cached `etag` and `last_modified` so the tracker can answer
+    /// `304 Not Modified` when the issue is unchanged.
+    ///
+    /// The default implementation ignores the cache metadata and falls back
+    /// to an unconditional [`Self::fetch`], returning an `Updated` outcome
+    /// with no new caching metadata. Providers that support conditional
+    /// requests override this to send the headers and translate a `304`
+    /// response into [`FetchOutcome::NotModified`].
+    async fn fetch_conditional(
+        &self,
+        id: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<FetchOutcome, ProviderError> {
+        let _ = (etag, last_modified);
+        let issue = self.fetch(id).await?;
+        Ok(FetchOutcome::Updated {
+            issue: Box::new(issue),
+            etag: None,
+            last_modified: None,
+        })
+    }
 
     /// Creates a new issue from `new`.
     ///

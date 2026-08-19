@@ -24,7 +24,10 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::{CloseReason, Issue, IssuePatch, IssueProvider, IssueState, NewIssue, ProviderError};
+use super::{
+    CloseReason, FetchOutcome, Issue, IssuePatch, IssueProvider, IssueState, NewIssue,
+    ProviderError,
+};
 use crate::config::{NotionConfig, NotionDatabaseConfig, ProviderKind, resolve_token};
 
 /// Notion API version pinned by the provider.
@@ -72,6 +75,24 @@ enum NotionRoute {
     },
     /// A direct `nt:<page-id>` page reference.
     Page(String),
+}
+
+/// The outcome of a conditional database query.
+enum QueryResult {
+    /// The tracker answered `304 Not Modified`: the issue is unchanged
+    /// since the cached metadata.
+    NotModified,
+    /// A matching page was returned, with any fresh caching headers.
+    Found {
+        /// The matching page.
+        page: Page,
+        /// Response `ETag` header, when present.
+        etag: Option<String>,
+        /// Response `Last-Modified` header, when present.
+        last_modified: Option<String>,
+    },
+    /// No matching page exists (404 or empty results).
+    Missing,
 }
 
 /// A Notion-backed issue provider owning one or more databases.
@@ -628,6 +649,85 @@ impl NotionProvider {
         }
     }
 
+    /// Queries `database` for the page with `unique_id`, sending conditional
+    /// request headers (`If-None-Match` / `If-Modified-Since`) when `etag` or
+    /// `last_modified` are supplied so the tracker can answer `304 Not
+    /// Modified` (VAL-CROSS-043).
+    async fn query_page_conditional(
+        &self,
+        database: &NotionDatabaseConfig,
+        unique_id: i64,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<QueryResult, ProviderError> {
+        let url = format!("{}/databases/{}/query", self.base_url, database.database_id);
+        let query = serde_json::json!({
+            "filter": {
+                "property": database.id_property,
+                "unique_id": { "equals": unique_id }
+            }
+        });
+        let mut request = self.client.post(&url).json(&query);
+        if let Some(etag) = etag
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(etag)
+        {
+            request = request.header("If-None-Match", value);
+        }
+        if let Some(last_modified) = last_modified
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(last_modified)
+        {
+            request = request.header("If-Modified-Since", value);
+        }
+        let response = request.send().await.map_err(ProviderError::from)?;
+        let status = response.status();
+        match status {
+            reqwest::StatusCode::NOT_MODIFIED => Ok(QueryResult::NotModified),
+            reqwest::StatusCode::OK => {
+                let etag = response
+                    .headers()
+                    .get("ETag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let last_modified = response
+                    .headers()
+                    .get("Last-Modified")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body: QueryResponse = response.json().await.map_err(ProviderError::from)?;
+                Ok(match body.results.into_iter().next() {
+                    Some(page) => QueryResult::Found {
+                        page,
+                        etag,
+                        last_modified,
+                    },
+                    None => QueryResult::Missing,
+                })
+            }
+            reqwest::StatusCode::NOT_FOUND => Ok(QueryResult::Missing),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                Err(ProviderError::Unauthorized)
+            }
+            reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let retry_after = response
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                Err(ProviderError::RateLimited { retry_after })
+            }
+            status if status.is_server_error() => Err(ProviderError::Network(format!(
+                "notion server error ({status})"
+            ))),
+            status => {
+                let message = response.text().await.unwrap_or_default();
+                Err(ProviderError::ApiError {
+                    status: status.as_u16(),
+                    message,
+                })
+            }
+        }
+    }
+
     /// Fetches a page directly by ID (`GET /v1/pages/{page-id}`).
     async fn get_page(&self, page_id: &str) -> Result<Page, ProviderError> {
         let url = format!("{}/pages/{page_id}", self.base_url);
@@ -818,6 +918,68 @@ impl IssueProvider for NotionProvider {
             NotionRoute::Page(page_id) => {
                 let page = self.get_page(&page_id).await?;
                 Ok(self.issue_from_page(None, None, Some(format!("nt:{page_id}")), page))
+            }
+        }
+    }
+
+    /// Conditional fetch: sends `If-None-Match` / `If-Modified-Since` headers
+    /// derived from the cached `etag`/`last_modified` so the tracker can
+    /// answer `304 Not Modified` when the issue is unchanged
+    /// (VAL-CROSS-043). A `304` yields [`FetchOutcome::NotModified`]; a `200`
+    /// yields the fresh issue plus any new caching headers.
+    async fn fetch_conditional(
+        &self,
+        id: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<FetchOutcome, ProviderError> {
+        let route = self.resolve(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a notion reference"))
+        })?;
+        match route {
+            NotionRoute::Database { name, unique_id } => {
+                let database = self.databases.get(&name).ok_or_else(|| {
+                    ProviderError::NotFound(format!("no notion database named '{name}'"))
+                })?;
+                match self
+                    .query_page_conditional(database, unique_id, etag, last_modified)
+                    .await?
+                {
+                    QueryResult::NotModified => Ok(FetchOutcome::NotModified),
+                    QueryResult::Found {
+                        page,
+                        etag,
+                        last_modified,
+                    } => Ok(FetchOutcome::Updated {
+                        issue: Box::new(self.issue_from_page(
+                            Some(database),
+                            Some(unique_id),
+                            None,
+                            page,
+                        )),
+                        etag,
+                        last_modified,
+                    }),
+                    QueryResult::Missing => Err(ProviderError::NotFound(format!(
+                        "{}-{unique_id}",
+                        database.prefix.as_deref().unwrap_or("")
+                    ))),
+                }
+            }
+            // Direct page refs fall back to an unconditional GET (Notion's
+            // page endpoint does not support conditional headers here).
+            NotionRoute::Page(page_id) => {
+                let page = self.get_page(&page_id).await?;
+                Ok(FetchOutcome::Updated {
+                    issue: Box::new(self.issue_from_page(
+                        None,
+                        None,
+                        Some(format!("nt:{page_id}")),
+                        page,
+                    )),
+                    etag: None,
+                    last_modified: None,
+                })
             }
         }
     }

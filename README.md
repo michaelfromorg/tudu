@@ -45,7 +45,7 @@ code, updating tracker state, and producing safe, reviewable patches.
 From source (a Rust toolchain is required):
 
 ```sh
-git clone https://github.com/org/tudu
+git clone https://github.com/michaelfromorg/tudu
 cd tudu/tudu
 cargo install --path .
 ```
@@ -321,8 +321,10 @@ tudu link --id REF --file PATH --line N -- "comment text"
 tudu status [PATH] [--since DATE] [flags]
 ```
 
-Global flags: `--config FILE`, `--basepath DIR`, `--format json|standard`,
-`--verbose`.
+Common flags (available on most subcommands): `--config FILE`,
+`--basepath DIR`, `--format json|standard`, `--verbose`. Availability is
+noted per command below; for example `--format` applies to `scan`, `sync`,
+`file`, and `status`, while `--verbose` is offered by `scan` and `sync`.
 
 ### `tudu scan`
 

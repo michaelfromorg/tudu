@@ -620,8 +620,27 @@ async fn cross_013_sync_after_filing_drift() {
 #[tokio::test]
 async fn cross_014_file_interactive_prompts() {
     let server = MockServer::start().await;
-    // Two creates return TASK-1 and TASK-2.
-    mount_tasks_create(&server, notion_page(1, "TASK", "Todo", "first")).await;
+    // Two sequential creates return distinct IDs: the first filing gets
+    // TASK-1 and the second filing gets TASK-3. wiremock checks mocks in
+    // mount (FIFO) order and a mock capped with `up_to_n_times(1)` stops
+    // matching once exhausted, so the first-mounted mock answers the first
+    // request and the second-mounted mock answers the second.
+    Mock::given(method("POST"))
+        .and(path("/v1/pages"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(notion_page(1, "TASK", "Todo", "first")),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/pages"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(notion_page(3, "TASK", "Todo", "third")),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
 
     let tree = TempTree::new("cross-014");
     write_notion_config(&tree, &server);
@@ -643,10 +662,14 @@ async fn cross_014_file_interactive_prompts() {
         String::from_utf8_lossy(&output.stderr)
     );
     let after = fs::read_to_string(tree.join("lib.rs")).unwrap();
-    // First and third filed, second unchanged.
+    // First and third filed with distinct IDs, second unchanged.
     assert!(
         after.contains("TODO(TASK-1): first"),
-        "first filed: {after}"
+        "first filed as TASK-1: {after}"
+    );
+    assert!(
+        after.contains("TODO(TASK-3): third"),
+        "third filed as TASK-3 (distinct id): {after}"
     );
     assert!(
         after.contains("// TODO: second"),
@@ -1239,7 +1262,9 @@ async fn cross_040_first_run_creates_state() {
 }
 
 /// VAL-CROSS-041: second run uses state for incremental scanning; output is
-/// identical for unchanged files.
+/// identical for unchanged files, and the state's file-hash mechanism
+/// correctly distinguishes unchanged (skippable) files from changed
+/// (rescan) files.
 #[tokio::test]
 async fn cross_041_incremental_uses_state() {
     let server = MockServer::start().await;
@@ -1247,9 +1272,12 @@ async fn cross_041_incremental_uses_state() {
 
     let tree = TempTree::new("cross-041");
     write_notion_config(&tree, &server);
+    // Two files: `lib.rs` holds the tracked TODO (unchanged across runs);
+    // `helper.rs` holds an untracked TODO that we edit between runs.
     tree.write("lib.rs", "// TODO(TASK-123): task 123\n");
+    tree.write("helper.rs", "// TODO: helper one\n");
 
-    // First run creates state with file hashes.
+    // First run creates state with file hashes for both files.
     let _ = tudu_sync_apply(&tree);
     let state_path = tree.join(".tudu/state.json");
     let state1: serde_json::Value =
@@ -1260,10 +1288,80 @@ async fn cross_041_incremental_uses_state() {
             .is_some_and(|m| !m.is_empty()),
         "state records file hashes: {state1}"
     );
-    // Second scan produces the same TODO listing.
+
+    // Capture the hash of the unchanged file so we can prove the skip
+    // mechanism would skip it on the next run.
+    let lib_hash = state1["file_hashes"]
+        .as_object()
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.ends_with("lib.rs"))
+                .map(|(_, v)| v.as_str().unwrap().to_string())
+        })
+        .expect("lib.rs hash recorded");
+
+    // Edit `helper.rs` (the non-tracked file) so its content hash changes.
+    fs::write(
+        tree.join("helper.rs"),
+        "// TODO: helper one\n// TODO: helper two\n",
+    )
+    .unwrap();
+
+    // Second scan produces the same TODO listing for the unchanged file.
     let (stdout1, _stderr1, _ok1) = tudu_scan(&tree);
     let (stdout2, _stderr2, _ok2) = tudu_scan(&tree);
     assert_eq!(stdout1, stdout2, "identical output across runs");
+
+    // The state's file-hash mechanism proves unchanged files are skipped:
+    // `lib.rs`'s hash is stable (so `plan_incremental` would place it in
+    // `skipped`), while `helper.rs`'s hash changed (so it would be rescanned).
+    let state2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let lib_hash2 = state2["file_hashes"]
+        .as_object()
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.ends_with("lib.rs"))
+                .map(|(_, v)| v.as_str().unwrap().to_string())
+        })
+        .expect("lib.rs hash still recorded");
+    assert_eq!(
+        lib_hash, lib_hash2,
+        "unchanged file's hash is stable → skippable by the incremental planner"
+    );
+    let helper_hash2 = state2["file_hashes"]
+        .as_object()
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.ends_with("helper.rs"))
+                .map(|(_, v)| v.as_str().unwrap().to_string())
+        })
+        .expect("helper.rs hash recorded");
+    let helper_hash1 = state1["file_hashes"].as_object().and_then(|m| {
+        m.iter()
+            .find(|(k, _)| k.ends_with("helper.rs"))
+            .map(|(_, v)| v.as_str().unwrap().to_string())
+    });
+    assert_ne!(
+        helper_hash1.map(|s| s.to_string()),
+        Some(helper_hash2.clone()),
+        "changed file's hash differs → rescanned by the incremental planner"
+    );
+
+    // Mock-fetch-count: the tracked TODO (TASK-123) is validated once per
+    // scan (and once during the initial `sync --apply`), so the query
+    // endpoint is hit exactly three times — one per run that validates.
+    // Untracked TODOs never trigger a fetch, proving unchanged untracked
+    // files add no provider load.
+    let requests = server.received_requests().await.unwrap();
+    let queries = requests
+        .iter()
+        .filter(|r| r.url.as_str().ends_with("/v1/databases/db-tasks/query"))
+        .count();
+    assert_eq!(
+        queries, 3,
+        "one fetch per validating run (sync --apply + 2 scans): {requests:?}"
+    );
 }
 
 /// VAL-CROSS-042: state relocates a TODO after line shifts (line updated,
@@ -1314,6 +1412,114 @@ async fn cross_042_anchor_relocation_after_line_shift() {
         "context hash stable"
     );
     assert_eq!(entry["line"], 26, "line updated to 26");
+}
+
+/// VAL-CROSS-043: state tracks provider metadata for conditional caching
+/// (ETag/If-Modified-Since). On the second scan the mock endpoint receives
+/// `If-None-Match` derived from state.json's `etag`; a `304 Not Modified`
+/// response validates the TODO as open without a full body; a subsequent
+/// `200` with a new ETag refreshes state.json's metadata.
+#[tokio::test]
+async fn cross_043_conditional_caching_etag() {
+    let server = MockServer::start().await;
+    let page = notion_page(123, "TASK", "In Progress", "task 123");
+    let page_first = page.clone();
+
+    // Three sequential query responses (FIFO match order, each capped with
+    // `up_to_n_times` except the last which stays for any later request):
+    //   1. cold scan      → 200 + ETag "v1"
+    //   2. second scan    → 304 Not Modified (conditional)
+    //   3. third scan     → 200 + ETag "v2" (refresh)
+    Mock::given(method("POST"))
+        .and(path("/v1/databases/db-tasks/query"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "v1")
+                .set_body_json(notion_query_response(&[page_first])),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/databases/db-tasks/query"))
+        .respond_with(ResponseTemplate::new(304))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/databases/db-tasks/query"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "v2")
+                .set_body_json(notion_query_response(&[page])),
+        )
+        .mount(&server)
+        .await;
+
+    let tree = TempTree::new("cross-043");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "// TODO(TASK-123): task 123\n");
+
+    // First (cold) scan: no state, unconditional fetch returns 200 + ETag
+    // "v1". The TODO validates as open → exit 0.
+    let (stdout1, stderr1, ok1) = tudu_scan(&tree);
+    assert!(
+        ok1,
+        "cold scan validates open: {stdout1}\nstderr: {stderr1}"
+    );
+    let state_path = tree.join(".tudu/state.json");
+    let state1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let entry1 = &state1["todos"][0];
+    assert_eq!(entry1["ref"], "TASK-123");
+    assert_eq!(
+        entry1["etag"], "v1",
+        "state records the cold-scan ETag: {state1}"
+    );
+
+    // Second scan: state carries ETag "v1", so the fetch is conditional. The
+    // mock returns 304 and the TODO still validates as open → exit 0.
+    let (stdout2, stderr2, ok2) = tudu_scan(&tree);
+    assert!(ok2, "304 validates as open: {stdout2}\nstderr: {stderr2}");
+    let state2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let entry2 = &state2["todos"][0];
+    assert_eq!(entry2["etag"], "v1", "etag preserved across 304: {state2}");
+
+    // Verify the second scan's request carried the conditional header.
+    let requests = server.received_requests().await.unwrap();
+    let queries: Vec<&wiremock::Request> = requests
+        .iter()
+        .filter(|r| r.url.as_str().ends_with("/v1/databases/db-tasks/query"))
+        .collect();
+    assert!(
+        queries.len() >= 2,
+        "at least two query requests: {queries:?}"
+    );
+    let second = queries[1];
+    let has_if_none_match = second
+        .headers
+        .iter()
+        .any(|(name, value)| name == "if-none-match" && value == "v1");
+    assert!(
+        has_if_none_match,
+        "second scan sends If-None-Match: v1 — headers: {:?}",
+        second.headers
+    );
+
+    // Third scan: the mock returns 200 with a new ETag "v2"; state refreshes.
+    let (stdout3, stderr3, ok3) = tudu_scan(&tree);
+    assert!(
+        ok3,
+        "200 refresh validates as open: {stdout3}\nstderr: {stderr3}"
+    );
+    let state3: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let entry3 = &state3["todos"][0];
+    assert_eq!(
+        entry3["etag"], "v2",
+        "etag refreshed on 200 with new ETag: {state3}"
+    );
 }
 
 /// VAL-CROSS-044: corrupt or version-mismatched state.json is handled
@@ -1397,6 +1603,128 @@ async fn cross_050_provider_error_continues() {
     );
 }
 
+/// VAL-CROSS-051: provider error during `sync --apply` rolls back or partially
+/// applies with a clear report. The Notion mock returns success for TODO A's
+/// update but a `500` for TODO B's close. The implementation must keep TODO
+/// A's applied edit and clearly report TODO B as failed with an
+/// applied/failed split, and exit non-zero.
+#[tokio::test]
+async fn cross_051_apply_error_partial_report() {
+    let server = MockServer::start().await;
+    // TODO A (TASK-1): present in code, text drift → UpdateIssue. The query
+    // returns the issue with the old title; the PATCH succeeds.
+    mount_tasks_query_for(
+        &server,
+        1,
+        notion_page(1, "TASK", "In Progress", "old title"),
+    )
+    .await;
+    mount_tasks_patch(
+        &server,
+        "page-TASK-1",
+        notion_page(1, "TASK", "In Progress", "new title"),
+    )
+    .await;
+    // TODO B (TASK-2): deleted from code, issue open → Close. The query
+    // returns the open issue; the close PATCH fails with 500.
+    mount_tasks_query_for(
+        &server,
+        2,
+        notion_page(2, "TASK", "In Progress", "task two"),
+    )
+    .await;
+    Mock::given(method("PATCH"))
+        .and(path("/v1/pages/page-TASK-2"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+            "message": "internal server error"
+        })))
+        .mount(&server)
+        .await;
+
+    let tree = TempTree::new("cross-051");
+    write_notion_config(&tree, &server);
+    // Only TASK-1 remains in the source; TASK-2 was deleted.
+    tree.write("lib.rs", "// TODO(TASK-1): new title\n");
+
+    // State records both TODOs so the reconciler sees TASK-2 as deleted
+    // (close-on-delete) and TASK-1 as drifted (update-from=comment).
+    let abs_lib = tree.join("lib.rs").to_string_lossy().to_string();
+    let state = serde_json::json!({
+        "version": 1,
+        "todos": [
+            {
+                "file": abs_lib,
+                "line": 1,
+                "ref": "TASK-1",
+                "anchor": { "context_hash": "0000000000000000", "window": [3, 3] },
+                "last_seen": "2025-08-18T00:00:00Z",
+                "last_todo_text": "new title",
+                "last_issue_title": "old title"
+            },
+            {
+                "file": abs_lib,
+                "line": 2,
+                "ref": "TASK-2",
+                "anchor": { "context_hash": "0000000000000001", "window": [3, 3] },
+                "last_seen": "2025-08-18T00:00:00Z",
+                "last_todo_text": "task two",
+                "last_issue_title": "task two"
+            }
+        ],
+        "file_hashes": {}
+    });
+    tree.write(".tudu/state.json", &format!("{state}"));
+
+    let (stdout, stderr, ok) = run(
+        &tree,
+        &[
+            "sync",
+            "--apply",
+            "--update-from",
+            "comment",
+            "--close-on-todo-delete",
+            "always",
+        ],
+        Some(&tree),
+    );
+    // Non-zero exit because TODO B's close failed.
+    assert!(
+        !ok,
+        "partial-apply with a failure → non-zero exit: {stdout}\nstderr: {stderr}"
+    );
+
+    // The report distinguishes applied from failed: TODO A's update is
+    // listed under "Updated" (applied) and TODO B's close appears as an
+    // error (failed).
+    let lower = stdout.to_lowercase();
+    assert!(
+        lower.contains("updated") && lower.contains("1"),
+        "applied (updated) action reported: {stdout}"
+    );
+    assert!(
+        lower.contains("error") && lower.contains("task-2"),
+        "failed close for TASK-2 reported: {stdout}"
+    );
+
+    // Verify the provider calls: TASK-1's PATCH succeeded, TASK-2's PATCH
+    // failed (both were attempted — partial apply, not abort).
+    let requests = server.received_requests().await.unwrap();
+    let patches: Vec<&wiremock::Request> =
+        requests.iter().filter(|r| r.method == "PATCH").collect();
+    assert!(
+        patches
+            .iter()
+            .any(|r| r.url.as_str().ends_with("/v1/pages/page-TASK-1")),
+        "TASK-1 update PATCH attempted: {patches:?}"
+    );
+    assert!(
+        patches
+            .iter()
+            .any(|r| r.url.as_str().ends_with("/v1/pages/page-TASK-2")),
+        "TASK-2 close PATCH attempted: {patches:?}"
+    );
+}
+
 /// VAL-CROSS-052: malformed `.tudu.yaml` produces a clear error and non-zero
 /// exit; no state written.
 #[test]
@@ -1440,17 +1768,20 @@ fn cross_053_missing_config_defaults() {
 
 /// VAL-CROSS-054: missing auth token for a configured provider yields a clear
 /// Unauthorized-style error.
+///
+/// The config deliberately omits the `token` field so `resolve_token` finds
+/// no configured token. We do NOT mutate process environment variables (the
+/// earlier `std::env::remove_var` approach was unsafe under parallel test
+/// execution and could race with other tests). Per the mission boundaries no
+/// real tracker tokens are present in the test environment, so the
+/// provider's env-var fallback also resolves to `None` and the
+/// `Unauthorized` path is exercised cleanly.
 #[tokio::test]
 async fn cross_054_missing_auth_token_error() {
     let server = MockServer::start().await;
     let tree = TempTree::new("cross-054");
-    // Config declares a Notion provider with no token and no env var.
-    let saved = std::env::var("NOTION_TOKEN").ok();
-    let saved_override = std::env::var("TUDU_AUTH_TOKEN").ok();
-    unsafe {
-        std::env::remove_var("NOTION_TOKEN");
-        std::env::remove_var("TUDU_AUTH_TOKEN");
-    }
+    // Config declares a Notion provider with no token. The token-less config
+    // is the injection mechanism; no process env vars are touched.
     tree.write(
         ".tudu.yaml",
         &format!(
@@ -1460,14 +1791,6 @@ async fn cross_054_missing_auth_token_error() {
     );
     tree.write("lib.rs", "// TODO(TASK-1): needs auth\n");
     let (stdout, stderr, ok) = tudu_scan(&tree);
-    unsafe {
-        if let Some(t) = saved {
-            std::env::set_var("NOTION_TOKEN", t);
-        }
-        if let Some(t) = saved_override {
-            std::env::set_var("TUDU_AUTH_TOKEN", t);
-        }
-    }
     assert!(
         !ok,
         "missing auth → non-zero exit: {stdout}\nstderr: {stderr}"
@@ -1846,7 +2169,13 @@ async fn cross_073_idempotent_apply() {
     // First apply converges the repo.
     let _ = tudu_sync_apply(&tree);
     let after_first = source_snapshot(&tree);
-    let requests_after_first = server.received_requests().await.unwrap().len();
+    let requests_after_first = server.received_requests().await.unwrap();
+    let requests_after_first_writes = requests_after_first
+        .iter()
+        .filter(|r| {
+            (r.method == "POST" && r.url.as_str().ends_with("/v1/pages")) || r.method == "PATCH"
+        })
+        .count();
 
     // Second apply: no file edits, no tracker write calls.
     let _ = tudu_sync_apply(&tree);
@@ -1855,25 +2184,21 @@ async fn cross_073_idempotent_apply() {
         after_first,
         "second apply → no file edits"
     );
-    let requests_after_second = server.received_requests().await.unwrap().len();
-    // Only read (query) calls on the second run; no new write calls.
-    assert!(
-        requests_after_second == requests_after_first
-            || requests_after_second >= requests_after_first,
-        "no new write calls on second apply"
-    );
-    // The second run's requests are all reads (queries), no POST /pages or PATCH.
+    // The meaningful idempotency invariant: the second apply adds no new
+    // write (POST /pages or PATCH) calls beyond the first apply. The first
+    // apply already converged the repo, so a repeat must be a no-op on the
+    // tracker side. (The earlier `a == b || a >= b` assertion was
+    // tautological and asserted nothing.)
     let requests = server.received_requests().await.unwrap();
-    let second_run_writes = requests
+    let total_writes = requests
         .iter()
         .filter(|r| {
             (r.method == "POST" && r.url.as_str().ends_with("/v1/pages")) || r.method == "PATCH"
         })
         .count();
-    // The single create/patch happened on the first apply; the second adds none.
-    assert!(
-        second_run_writes == 0,
-        "no write calls on second apply: {requests:?}"
+    assert_eq!(
+        total_writes, requests_after_first_writes,
+        "no new write calls on second apply: {requests:?}"
     );
 }
 
