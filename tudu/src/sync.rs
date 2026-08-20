@@ -52,6 +52,9 @@ pub struct SyncInput<'a> {
     /// Whether to apply edits/mutations in place (`true`) or write patches
     /// (`false`).
     pub apply: bool,
+    /// Repository origin (`github.com/org/repo`), used to link the recorded
+    /// source location of a filed issue.
+    pub origin: Option<&'a str>,
 }
 
 /// The outcome of a sync run.
@@ -81,6 +84,7 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
         input.state,
         input.policy,
         input.approval,
+        input.origin,
     )
     .await;
 
@@ -336,6 +340,9 @@ pub struct FileInput<'a, R: ?Sized> {
     /// Source of interactive prompt responses (stdin in the CLI, a cursor in
     /// tests). Ignored when `interactive` is false.
     pub reader: &'a mut R,
+    /// Repository origin (`github.com/org/repo`), used to link the recorded
+    /// source location of a filed issue.
+    pub origin: Option<&'a str>,
 }
 
 /// One successfully filed issue.
@@ -428,17 +435,18 @@ pub async fn run_file<R: ?Sized + AsyncBufRead + Unpin>(
 
         // VAL-CMD-032: a malformed attribute (e.g. an invalid due date)
         // aborts the filing for this TODO instead of being silently dropped.
-        let mut new_issue = match reconciler::new_issue_for(todo, new_title.as_deref()) {
-            Ok(issue) => issue,
-            Err(error) => {
-                errors.push(FileError {
-                    file: todo.file_path.clone(),
-                    line: todo.line_number,
-                    error,
-                });
-                continue;
-            }
-        };
+        let mut new_issue =
+            match reconciler::new_issue_for(todo, new_title.as_deref(), input.origin) {
+                Ok(issue) => issue,
+                Err(error) => {
+                    errors.push(FileError {
+                        file: todo.file_path.clone(),
+                        line: todo.line_number,
+                        error,
+                    });
+                    continue;
+                }
+            };
         // The `--db` flag overrides any `db` attribute on the TODO.
         if let Some(db) = input.db {
             new_issue
@@ -624,6 +632,7 @@ mod tests {
             contents: &map,
             approval: Approval::NonInteractive,
             apply: true,
+            origin: None,
         };
         let result = run_sync(&input).await;
         assert_eq!(result.created.len(), 1);
@@ -661,6 +670,7 @@ mod tests {
             contents: &map2,
             approval: Approval::NonInteractive,
             apply: true,
+            origin: None,
         };
         let result2 = run_sync(&input2).await;
         assert!(
@@ -712,6 +722,7 @@ mod tests {
             contents: &BTreeMap::new(),
             approval: Approval::NonInteractive,
             apply: true,
+            origin: None,
         };
         let result = run_sync(&input).await;
         assert_eq!(result.closed, vec!["TASK-1"]);
@@ -752,6 +763,7 @@ mod tests {
             contents: &map,
             approval: Approval::NonInteractive,
             apply: true,
+            origin: None,
         };
         let result = run_sync(&input).await;
         assert!(!result.writes.applied.is_empty());
@@ -816,6 +828,7 @@ mod tests {
             contents: &map,
             approval: Approval::NonInteractive,
             apply: false,
+            origin: None,
         };
         let result = run_sync(&input).await;
         assert_eq!(std::fs::read_to_string(&src).unwrap(), body);
@@ -873,6 +886,7 @@ mod tests {
             contents: &map,
             approval: Approval::NonInteractive,
             apply: false,
+            origin: None,
         })
         .await;
         assert_eq!(r1.writes.patches.len(), 1);
@@ -891,6 +905,7 @@ mod tests {
             contents: &map2,
             approval: Approval::NonInteractive,
             apply: true,
+            origin: None,
         })
         .await;
         assert_eq!(std::fs::read_to_string(&src).unwrap(), new_body);
@@ -907,6 +922,7 @@ mod tests {
             contents: &map3,
             approval: Approval::NonInteractive,
             apply: true,
+            origin: None,
         })
         .await;
         assert!(r3.writes.applied.is_empty(), "{:?}", r3.writes.applied);
@@ -977,6 +993,7 @@ mod tests {
             interactive,
             apply,
             reader,
+            origin: None,
         }
     }
 

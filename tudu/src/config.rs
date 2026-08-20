@@ -411,12 +411,24 @@ pub struct OutputConfig {
 pub struct NotionDatabaseConfig {
     /// Notion database ID.
     pub database_id: String,
+    /// Data source ID, for databases addressed through the `2025-09-03` API.
+    ///
+    /// A Notion database can hold several data sources, and the older
+    /// `/v1/databases/{id}/query` endpoint cannot address one of them; setting
+    /// this routes every request for this database through `/v1/data_sources`
+    /// instead. Nothing else needs to change: the API version follows from
+    /// this field being set, so the two can never disagree.
+    #[serde(default)]
+    pub data_source_id: Option<String>,
     /// Reference prefix routed to this database, e.g. `TASK` for `TASK-123`.
     #[serde(default)]
     pub prefix: Option<String>,
     /// Property holding the human-readable issue ID.
     #[serde(default = "default_id_property")]
     pub id_property: String,
+    /// Type of the ID property: `"unique_id"` (the default) or `"number"`.
+    #[serde(default = "default_id_property_type")]
+    pub id_property_type: String,
     /// Property holding the issue title.
     #[serde(default = "default_title_property")]
     pub title_property: String,
@@ -440,6 +452,10 @@ pub struct NotionDatabaseConfig {
     /// Property holding the priority.
     #[serde(default)]
     pub priority_property: Option<String>,
+    /// Text property recording where the TODO lives, as `path:line`. When the
+    /// repository `origin` is configured the text links to the line.
+    #[serde(default)]
+    pub location_property: Option<String>,
     /// Status values that mean "this issue is finished".
     #[serde(default = "default_done_statuses")]
     pub done_statuses: Vec<String>,
@@ -447,6 +463,10 @@ pub struct NotionDatabaseConfig {
 
 fn default_id_property() -> String {
     "ID".to_string()
+}
+
+fn default_id_property_type() -> String {
+    "unique_id".to_string()
 }
 
 fn default_title_property() -> String {
@@ -517,8 +537,10 @@ impl NotionConfig {
                 DEFAULT_NOTION_DATABASE.to_string(),
                 NotionDatabaseConfig {
                     database_id,
+                    data_source_id: None,
                     prefix: None,
                     id_property: default_id_property(),
+                    id_property_type: default_id_property_type(),
                     title_property: default_title_property(),
                     status_property: None,
                     labels_property: None,
@@ -526,6 +548,7 @@ impl NotionConfig {
                     assignee_property_type: None,
                     due_property: None,
                     priority_property: None,
+                    location_property: None,
                     done_statuses: default_done_statuses(),
                 },
             );

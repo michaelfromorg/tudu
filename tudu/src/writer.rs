@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use similar::TextDiff;
 
 use crate::error::{Result, TuduError};
-use crate::parser::TodoMarker;
 use crate::parser::syntax::find_todo;
+use crate::parser::{ParseOptions, TodoMarker, TodoReference, parse_reference};
 
 /// One file-side edit applied to a single TODO line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +352,12 @@ fn annotate_closed(span: &str) -> String {
 
 /// Replaces the reference with `new_ref`, preserving the marker word and text.
 /// Used by `tudu file` to rewrite `TODO: <text>` → `TODO(NEW_ID): <text>`.
+///
+/// Anything the old reference slot held that was not itself a reference is kept
+/// as the first attribute, so an owner survives filing:
+/// `TODO(benkraft): x` → `TODO(TASK-1, benkraft): x`. The `new` keyword and an
+/// already-tracked id are consumed instead, since `new_ref` replaces them.
+/// Attributes that already followed the reference are preserved in order.
 fn rewrite_ref(span: &str, new_ref: &str) -> String {
     let Some(syntax) = find_todo(span) else {
         return span.to_string();
@@ -360,10 +366,30 @@ fn rewrite_ref(span: &str, new_ref: &str) -> String {
     let text = syntax.text;
     let has_colon = syntax.has_colon;
 
+    let mut carried: Vec<&str> = Vec::new();
+    if let Some(old_ref) = syntax.reference().map(str::trim)
+        && !old_ref.is_empty()
+        && matches!(
+            parse_reference(old_ref, &ParseOptions::default()),
+            TodoReference::Untracked
+        )
+    {
+        carried.push(old_ref);
+    }
+    if let Some(attributes) = syntax.attributes().map(str::trim)
+        && !attributes.is_empty()
+    {
+        carried.push(attributes);
+    }
+
     let mut out = String::new();
     out.push_str(marker_word);
     out.push('(');
     out.push_str(new_ref);
+    for segment in &carried {
+        out.push_str(", ");
+        out.push_str(segment);
+    }
     out.push(')');
     if has_colon {
         out.push(':');
@@ -574,6 +600,88 @@ mod tests {
             other => panic!("expected Replace, got {other:?}"),
         };
         assert_eq!(new, "// TODO(TASK-1): implement X");
+    }
+
+    /// An owner in the reference slot survives filing as the first attribute,
+    /// so `TODO(benkraft):` does not lose its owner to the new id.
+    #[test]
+    fn rewrite_for_filing_keeps_owner() {
+        let new = match apply_edit_to_line(
+            "// TODO(benkraft): Skip this whole stage",
+            "TODO(benkraft): Skip this whole stage",
+            &EditKind::RewriteRef {
+                new_ref: "TUDU-7".into(),
+            },
+        ) {
+            LineOutcome::Replace(s) => s,
+            other => panic!("expected Replace, got {other:?}"),
+        };
+        assert_eq!(new, "// TODO(TUDU-7, benkraft): Skip this whole stage");
+    }
+
+    /// Several owners in the reference slot are all carried over.
+    #[test]
+    fn rewrite_for_filing_keeps_every_owner() {
+        let new = match apply_edit_to_line(
+            "# TODO(karn, look): revisit",
+            "TODO(karn, look): revisit",
+            &EditKind::RewriteRef {
+                new_ref: "TUDU-8".into(),
+            },
+        ) {
+            LineOutcome::Replace(s) => s,
+            other => panic!("expected Replace, got {other:?}"),
+        };
+        assert_eq!(new, "# TODO(TUDU-8, karn, look): revisit");
+    }
+
+    /// The `new` keyword asked for the issue that `new_ref` now names, so it is
+    /// consumed rather than carried over.
+    #[test]
+    fn rewrite_for_filing_consumes_new_keyword() {
+        let new = match apply_edit_to_line(
+            "// TODO(new): implement X",
+            "TODO(new): implement X",
+            &EditKind::RewriteRef {
+                new_ref: "TUDU-9".into(),
+            },
+        ) {
+            LineOutcome::Replace(s) => s,
+            other => panic!("expected Replace, got {other:?}"),
+        };
+        assert_eq!(new, "// TODO(TUDU-9): implement X");
+    }
+
+    /// An empty reference slot does not become a dangling comma.
+    #[test]
+    fn rewrite_for_filing_ignores_empty_parens() {
+        let new = match apply_edit_to_line(
+            "// TODO(): implement X",
+            "TODO(): implement X",
+            &EditKind::RewriteRef {
+                new_ref: "TUDU-10".into(),
+            },
+        ) {
+            LineOutcome::Replace(s) => s,
+            other => panic!("expected Replace, got {other:?}"),
+        };
+        assert_eq!(new, "// TODO(TUDU-10): implement X");
+    }
+
+    /// A block comment keeps its closer, and the owner still moves across.
+    #[test]
+    fn rewrite_for_filing_keeps_owner_and_block_closer() {
+        let new = match apply_edit_to_line(
+            "/* TODO(leon): tidy up */",
+            "TODO(leon): tidy up */",
+            &EditKind::RewriteRef {
+                new_ref: "TUDU-11".into(),
+            },
+        ) {
+            LineOutcome::Replace(s) => s,
+            other => panic!("expected Replace, got {other:?}"),
+        };
+        assert_eq!(new, "/* TODO(TUDU-11, leon): tidy up */");
     }
 
     /// VAL-SYNC-041 / VAL-SYNC-064: patch-only run leaves source untouched.

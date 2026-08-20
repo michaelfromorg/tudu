@@ -89,6 +89,7 @@ pub async fn run_status(input: &StatusInput<'_>) -> StatusResult {
         input.state,
         input.policy,
         Approval::NonInteractive,
+        None,
     )
     .await;
 

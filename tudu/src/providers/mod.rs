@@ -32,7 +32,7 @@ pub use notion::NotionProvider;
 pub use registry::{ProviderEntry, ProviderRegistry, Route};
 pub use tokens::{TokenCache, TokenCacheError};
 pub use types::{
-    CloseReason, FetchOutcome, Issue, IssuePatch, IssueState, NewIssue, ProviderError,
+    CloseReason, FetchOutcome, Issue, IssuePatch, IssueSource, IssueState, NewIssue, ProviderError,
 };
 
 /// The behaviour every issue tracker integration must provide.

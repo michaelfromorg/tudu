@@ -33,6 +33,64 @@ use crate::config::{NotionConfig, NotionDatabaseConfig, ProviderKind, resolve_to
 /// Notion API version pinned by the provider.
 const NOTION_VERSION: &str = "2022-06-28";
 
+/// Notion API version used for databases addressed by data source. The
+/// `/v1/data_sources` endpoints do not exist before this version.
+const NOTION_VERSION_DATA_SOURCES: &str = "2025-09-03";
+
+/// How a request is retried after a rate limit or a transient server error.
+#[derive(Debug, Clone, Copy)]
+struct RetryPolicy {
+    /// Attempts after the first before the error is surfaced.
+    max_retries: u32,
+    /// Delay before the first retry, doubled on each attempt.
+    base_delay: std::time::Duration,
+    /// Ceiling on any single delay, including one the tracker asked for, so a
+    /// large `Retry-After` cannot stall a long run indefinitely.
+    max_delay: std::time::Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 5,
+            base_delay: std::time::Duration::from_millis(500),
+            max_delay: std::time::Duration::from_secs(30),
+        }
+    }
+}
+
+/// The Notion API version to use for `database`.
+///
+/// Data-source configs need the newer API because `/v1/data_sources` does not
+/// exist before it; everything else stays on the pinned version.
+fn api_version(database: Option<&NotionDatabaseConfig>) -> &'static str {
+    match database {
+        Some(database) if database.data_source_id.is_some() => NOTION_VERSION_DATA_SOURCES,
+        _ => NOTION_VERSION,
+    }
+}
+
+/// The `parent` object that files a new page into `database`.
+fn parent_of(database: &NotionDatabaseConfig) -> serde_json::Value {
+    match &database.data_source_id {
+        Some(data_source_id) => serde_json::json!({
+            "type": "data_source_id",
+            "data_source_id": data_source_id,
+        }),
+        None => serde_json::json!({ "database_id": database.database_id }),
+    }
+}
+
+/// The `Retry-After` delay a response asks for, when it names one.
+fn retry_after_of(response: &reqwest::Response) -> Option<std::time::Duration> {
+    response
+        .headers()
+        .get("Retry-After")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+}
+
 /// A database query response: a list of pages.
 #[derive(Debug, Deserialize)]
 struct QueryResponse {
@@ -105,6 +163,8 @@ pub struct NotionProvider {
     default_database: String,
     /// Prefix (uppercased) → database name, for shorthand routing.
     prefix_index: BTreeMap<String, String>,
+    /// How rate limits and transient server errors are retried.
+    retry: RetryPolicy,
 }
 
 impl NotionProvider {
@@ -125,13 +185,6 @@ impl NotionProvider {
                 .parse()
                 .map_err(|_| ProviderError::Unauthorized)?,
         );
-        headers.insert(
-            "Notion-Version",
-            NOTION_VERSION
-                .parse()
-                .map_err(|_| ProviderError::Unauthorized)?,
-        );
-
         let client = reqwest::Client::builder()
             .default_headers(headers)
             .build()
@@ -169,6 +222,7 @@ impl NotionProvider {
             databases: config.databases.clone(),
             default_database,
             prefix_index,
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -178,6 +232,61 @@ impl NotionProvider {
     /// owns every database so shorthand references route correctly.
     pub fn from_config(config: &NotionConfig) -> Result<Self, ProviderError> {
         Self::new(config)
+    }
+
+    /// Sends a request built by `build`, retrying rate limits and transient
+    /// server errors with exponential backoff.
+    ///
+    /// Notion rate limits at roughly three requests a second, which a bulk
+    /// filing run reaches immediately. Without the retry such a run would drop
+    /// TODOs on the floor instead of slowing down to the tracker's pace.
+    async fn send_with_retry(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let mut attempt = 0;
+        loop {
+            let retry_after = match build().send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    let retryable = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status.is_server_error();
+                    if !retryable || attempt >= self.retry.max_retries {
+                        return Ok(response);
+                    }
+                    retry_after_of(&response)
+                }
+                Err(error) => {
+                    if attempt >= self.retry.max_retries {
+                        return Err(ProviderError::from(error));
+                    }
+                    None
+                }
+            };
+            let delay = retry_after
+                .unwrap_or(self.retry.base_delay * 2u32.pow(attempt))
+                .min(self.retry.max_delay);
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+        }
+    }
+
+    /// Turns retries off, so a test can assert the surfaced error without
+    /// waiting out the backoff.
+    #[cfg(test)]
+    fn without_retries(mut self) -> Self {
+        self.retry.max_retries = 0;
+        self
+    }
+
+    /// The URL that queries `database` for matching pages.
+    fn query_url(&self, database: &NotionDatabaseConfig) -> String {
+        match &database.data_source_id {
+            Some(data_source_id) => {
+                format!("{}/data_sources/{}/query", self.base_url, data_source_id)
+            }
+            None => format!("{}/databases/{}/query", self.base_url, database.database_id),
+        }
     }
 
     /// Looks up the database registered for `prefix`, ignoring case.
@@ -233,6 +342,7 @@ impl NotionProvider {
             .get("unique_id")
             .and_then(|uid| uid.get("number"))
             .and_then(|number| number.as_i64())
+            .or_else(|| value.get("number").and_then(|number| number.as_i64()))
     }
 
     /// Extracts the title text from a page's title property.
@@ -495,6 +605,21 @@ impl NotionProvider {
             );
         }
 
+        // Source location, as linked text so the cell reads as `path:line`
+        // but still opens the code.
+        if let Some(location_property) = &database.location_property
+            && let Some(source) = &new.source
+        {
+            let mut text = serde_json::json!({ "content": source.label() });
+            if let Some(url) = &source.url {
+                text["link"] = serde_json::json!({ "url": url });
+            }
+            properties.insert(
+                location_property.clone(),
+                serde_json::json!({ "rich_text": [{ "text": text }] }),
+            );
+        }
+
         // prop.* overrides.
         for (key, value) in &new.properties {
             if let Some(property) = key.strip_prefix("prop.") {
@@ -604,20 +729,30 @@ impl NotionProvider {
         database: &NotionDatabaseConfig,
         unique_id: i64,
     ) -> Result<Option<Page>, ProviderError> {
-        let url = format!("{}/databases/{}/query", self.base_url, database.database_id);
-        let query = serde_json::json!({
-            "filter": {
+        let url = self.query_url(database);
+        let filter = if database.id_property_type.eq_ignore_ascii_case("number") {
+            serde_json::json!({
+                "property": database.id_property,
+                "number": { "equals": unique_id }
+            })
+        } else {
+            serde_json::json!({
                 "property": database.id_property,
                 "unique_id": { "equals": unique_id }
-            }
+            })
+        };
+        let query = serde_json::json!({
+            "filter": filter
         });
+        let version = api_version(Some(database));
         let response = self
-            .client
-            .post(&url)
-            .json(&query)
-            .send()
-            .await
-            .map_err(ProviderError::from)?;
+            .send_with_retry(|| {
+                self.client
+                    .post(&url)
+                    .header("Notion-Version", version)
+                    .json(&query)
+            })
+            .await?;
         let status = response.status();
         match status {
             reqwest::StatusCode::OK => {
@@ -660,14 +795,26 @@ impl NotionProvider {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> Result<QueryResult, ProviderError> {
-        let url = format!("{}/databases/{}/query", self.base_url, database.database_id);
-        let query = serde_json::json!({
-            "filter": {
+        let url = self.query_url(database);
+        let filter = if database.id_property_type.eq_ignore_ascii_case("number") {
+            serde_json::json!({
+                "property": database.id_property,
+                "number": { "equals": unique_id }
+            })
+        } else {
+            serde_json::json!({
                 "property": database.id_property,
                 "unique_id": { "equals": unique_id }
-            }
+            })
+        };
+        let query = serde_json::json!({
+            "filter": filter
         });
-        let mut request = self.client.post(&url).json(&query);
+        let mut request = self
+            .client
+            .post(&url)
+            .header("Notion-Version", api_version(Some(database)))
+            .json(&query);
         if let Some(etag) = etag
             && let Ok(value) = reqwest::header::HeaderValue::from_str(etag)
         {
@@ -729,14 +876,16 @@ impl NotionProvider {
     }
 
     /// Fetches a page directly by ID (`GET /v1/pages/{page-id}`).
-    async fn get_page(&self, page_id: &str) -> Result<Page, ProviderError> {
+    async fn get_page(
+        &self,
+        database: Option<&NotionDatabaseConfig>,
+        page_id: &str,
+    ) -> Result<Page, ProviderError> {
         let url = format!("{}/pages/{page_id}", self.base_url);
+        let version = api_version(database);
         let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(ProviderError::from)?;
+            .send_with_retry(|| self.client.get(&url).header("Notion-Version", version))
+            .await?;
         let status = response.status();
         match status {
             reqwest::StatusCode::OK => response.json().await.map_err(ProviderError::from),
@@ -770,18 +919,21 @@ impl NotionProvider {
     /// PATCHes a page's properties and returns the updated page.
     async fn patch_page(
         &self,
+        database: Option<&NotionDatabaseConfig>,
         page_id: &str,
         properties: serde_json::Value,
     ) -> Result<Page, ProviderError> {
         let url = format!("{}/pages/{page_id}", self.base_url);
         let body = serde_json::json!({ "properties": properties });
+        let version = api_version(database);
         let response = self
-            .client
-            .patch(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(ProviderError::from)?;
+            .send_with_retry(|| {
+                self.client
+                    .patch(&url)
+                    .header("Notion-Version", version)
+                    .json(&body)
+            })
+            .await?;
         let status = response.status();
         match status {
             reqwest::StatusCode::OK => response.json().await.map_err(ProviderError::from),
@@ -821,7 +973,7 @@ impl NotionProvider {
         let url = format!("{}/pages", self.base_url);
         let properties = Self::properties_for_create(database, new);
         let mut body = serde_json::json!({
-            "parent": { "database_id": database.database_id },
+            "parent": parent_of(database),
             "properties": properties,
         });
         if let Some(description) = &new.description {
@@ -833,13 +985,15 @@ impl NotionProvider {
             }]);
         }
 
+        let version = api_version(Some(database));
         let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(ProviderError::from)?;
+            .send_with_retry(|| {
+                self.client
+                    .post(&url)
+                    .header("Notion-Version", version)
+                    .json(&body)
+            })
+            .await?;
         let status = response.status();
         match status {
             reqwest::StatusCode::OK | reqwest::StatusCode::CREATED => {
@@ -916,7 +1070,7 @@ impl IssueProvider for NotionProvider {
                 }
             }
             NotionRoute::Page(page_id) => {
-                let page = self.get_page(&page_id).await?;
+                let page = self.get_page(None, &page_id).await?;
                 Ok(self.issue_from_page(None, None, Some(format!("nt:{page_id}")), page))
             }
         }
@@ -969,7 +1123,7 @@ impl IssueProvider for NotionProvider {
             // Direct page refs fall back to an unconditional GET (Notion's
             // page endpoint does not support conditional headers here).
             NotionRoute::Page(page_id) => {
-                let page = self.get_page(&page_id).await?;
+                let page = self.get_page(None, &page_id).await?;
                 Ok(FetchOutcome::Updated {
                     issue: Box::new(self.issue_from_page(
                         None,
@@ -1015,7 +1169,7 @@ impl IssueProvider for NotionProvider {
                 serde_json::Value::Object(properties)
             }
         };
-        let page = self.patch_page(&page_id, properties).await?;
+        let page = self.patch_page(database, &page_id, properties).await?;
         Ok(self.issue_from_page(database, None, Some(id.to_string()), page))
     }
 
@@ -1042,7 +1196,7 @@ impl IssueProvider for NotionProvider {
             }
             None => serde_json::Value::Object(serde_json::Map::new()),
         };
-        let page = self.patch_page(&page_id, properties).await?;
+        let page = self.patch_page(database, &page_id, properties).await?;
         Ok(self.issue_from_page(database, None, Some(id.to_string()), page))
     }
 
@@ -1075,6 +1229,7 @@ impl IssueProvider for NotionProvider {
 
 #[cfg(test)]
 mod tests {
+    use super::super::IssueSource;
     use super::*;
     use crate::config::NotionConfig;
     use chrono::NaiveDate;
@@ -1086,8 +1241,10 @@ mod tests {
     fn tasks_database() -> NotionDatabaseConfig {
         NotionDatabaseConfig {
             database_id: "db-tasks".to_string(),
+            data_source_id: None,
             prefix: Some("TASK".to_string()),
             id_property: "ID".to_string(),
+            id_property_type: "unique_id".to_string(),
             title_property: "Name".to_string(),
             status_property: Some("Status".to_string()),
             labels_property: Some("Labels".to_string()),
@@ -1095,6 +1252,7 @@ mod tests {
             assignee_property_type: None,
             due_property: Some("Due".to_string()),
             priority_property: None,
+            location_property: None,
             done_statuses: vec!["Done".to_string(), "Resolved".to_string()],
         }
     }
@@ -1102,8 +1260,10 @@ mod tests {
     fn bugs_database() -> NotionDatabaseConfig {
         NotionDatabaseConfig {
             database_id: "db-bugs".to_string(),
+            data_source_id: None,
             prefix: Some("BUG".to_string()),
             id_property: "ID".to_string(),
+            id_property_type: "unique_id".to_string(),
             title_property: "Title".to_string(),
             status_property: Some("State".to_string()),
             labels_property: Some("Tags".to_string()),
@@ -1111,6 +1271,7 @@ mod tests {
             assignee_property_type: Some("rich_text".to_string()),
             due_property: None,
             priority_property: Some("Priority".to_string()),
+            location_property: None,
             done_statuses: vec!["Fixed".to_string(), "Won't Fix".to_string()],
         }
     }
@@ -1145,6 +1306,57 @@ mod tests {
                 "Due": { "date": { "start": "2025-12-31" } }
             }
         })
+    }
+
+    #[tokio::test]
+    async fn fetch_supports_number_id_properties() {
+        let server = MockServer::start().await;
+        let mut config = multi_config_at(&server);
+        config
+            .databases
+            .get_mut("tasks")
+            .expect("tasks database")
+            .id_property_type = "number".to_string();
+
+        let mut page = page_json(287704, "TASK", "In Progress");
+        page["properties"]["ID"] = serde_json::json!({ "number": 287704 });
+        Mock::given(method("POST"))
+            .and(path("/v1/databases/db-tasks/query"))
+            .and(body_partial_json(serde_json::json!({
+                "filter": { "property": "ID", "number": { "equals": 287704 } }
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": [page] })),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = NotionProvider::new(&config).expect("provider builds");
+        let issue = provider
+            .fetch("TASK-287704")
+            .await
+            .expect("number ID fetch");
+        assert_eq!(issue.identifier, "TASK-287704");
+        assert_eq!(issue.title, "TASK issue 287704");
+    }
+
+    #[test]
+    fn unique_id_of_extracts_both_notion_id_formats() {
+        let database = tasks_database();
+        let unique_id_page: Page =
+            serde_json::from_value(page_json(17, "TASK", "Todo")).expect("unique ID page");
+        assert_eq!(
+            NotionProvider::unique_id_of(&database, &unique_id_page),
+            Some(17)
+        );
+
+        let mut number_page = page_json(287704, "TASK", "Todo");
+        number_page["properties"]["ID"] = serde_json::json!({ "number": 287704 });
+        let number_page: Page = serde_json::from_value(number_page).expect("number ID page");
+        assert_eq!(
+            NotionProvider::unique_id_of(&database, &number_page),
+            Some(287704)
+        );
     }
 
     #[tokio::test]
@@ -1387,10 +1599,105 @@ mod tests {
             assignee: Some("user-1".to_string()),
             due: Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()),
             properties,
+            source: None,
         };
         let created = provider.create(new).await.unwrap();
         assert_eq!(created.identifier, "TASK-18");
         assert_eq!(created.title, "TASK issue 18");
+    }
+
+    /// A data-source database files through `/v1/data_sources` and records the
+    /// TODO's location as linked text.
+    #[tokio::test]
+    async fn create_into_data_source_records_linked_location() {
+        let server = MockServer::start().await;
+        let expected = serde_json::json!({
+            "parent": {
+                "type": "data_source_id",
+                "data_source_id": "ds-todos"
+            },
+            "properties": {
+                "Name": { "title": [{ "text": { "content": "handle new locales" } }] },
+                "Location": { "rich_text": [{ "text": {
+                    "content": "src/shared/dates.ts:78",
+                    "link": { "url": "https://github.com/makenotion/notion-next/blob/HEAD/src/shared/dates.ts#L78" }
+                } }] }
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/v1/pages"))
+            .and(header("Notion-Version", "2025-09-03"))
+            .and(body_partial_json(expected))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page_json(
+                3,
+                "TUDU",
+                "Not started",
+            )))
+            .mount(&server)
+            .await;
+
+        let mut database = tasks_database();
+        database.data_source_id = Some("ds-todos".to_string());
+        database.prefix = Some("TUDU".to_string());
+        database.location_property = Some("Location".to_string());
+        let mut databases = BTreeMap::new();
+        databases.insert("todos".to_string(), database);
+        let provider = NotionProvider::new(&NotionConfig {
+            databases,
+            default_database: Some("todos".to_string()),
+            base_url: Some(format!("{}/v1", server.uri())),
+            token: Some("secret".to_string()),
+            ..NotionConfig::default()
+        })
+        .unwrap();
+
+        let new = NewIssue {
+            title: "handle new locales".to_string(),
+            source: Some(IssueSource::new(
+                std::path::Path::new("src/shared/dates.ts"),
+                78,
+                Some("github.com/makenotion/notion-next"),
+            )),
+            ..NewIssue::default()
+        };
+        let created = provider.create(new).await.unwrap();
+        assert_eq!(created.identifier, "TUDU-3");
+    }
+
+    /// Without a configured origin the location is still recorded, just as
+    /// plain text with no link.
+    #[test]
+    fn location_without_origin_has_no_link() {
+        let mut database = tasks_database();
+        database.location_property = Some("Location".to_string());
+        let new = NewIssue {
+            title: "t".to_string(),
+            source: Some(IssueSource::new(std::path::Path::new("src/a.ts"), 4, None)),
+            ..NewIssue::default()
+        };
+        let properties = NotionProvider::properties_for_create(&database, &new);
+        assert_eq!(
+            properties["Location"],
+            serde_json::json!({ "rich_text": [{ "text": { "content": "src/a.ts:4" } }] })
+        );
+    }
+
+    /// A database with no `location_property` records nothing, so filing into a
+    /// tracker that has no such column stays valid.
+    #[test]
+    fn location_is_omitted_without_a_configured_property() {
+        let database = tasks_database();
+        let new = NewIssue {
+            title: "t".to_string(),
+            source: Some(IssueSource::new(
+                std::path::Path::new("src/a.ts"),
+                4,
+                Some("github.com/org/repo"),
+            )),
+            ..NewIssue::default()
+        };
+        let properties = NotionProvider::properties_for_create(&database, &new);
+        assert!(properties.get("Location").is_none());
     }
 
     #[tokio::test]
@@ -1613,7 +1920,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = provider_at(&server);
+        let provider = provider_at(&server).without_retries();
         let error = provider.fetch("TASK-17").await.unwrap_err();
         match error {
             ProviderError::RateLimited { retry_after } => assert_eq!(retry_after, Some(30)),
@@ -1630,7 +1937,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = provider_at(&server);
+        let provider = provider_at(&server).without_retries();
         let error = provider.fetch("TASK-17").await.unwrap_err();
         assert!(matches!(error, ProviderError::Network(_)));
     }
@@ -1646,7 +1953,9 @@ mod tests {
             token: Some("nt-secret".to_string()),
             base_url: Some("http://127.0.0.1:1/v1".to_string()),
         };
-        let provider = NotionProvider::new(&config).expect("provider builds");
+        let provider = NotionProvider::new(&config)
+            .expect("provider builds")
+            .without_retries();
         let error = provider.fetch("TASK-17").await.unwrap_err();
         assert!(matches!(error, ProviderError::Network(_)));
     }

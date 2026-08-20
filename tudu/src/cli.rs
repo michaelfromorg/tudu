@@ -437,6 +437,7 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
         contents: &contents,
         approval,
         apply,
+        origin: config.origin.as_deref(),
     };
 
     let result = crate::sync::run_sync(&input).await;
@@ -552,6 +553,7 @@ async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
         interactive: args.interactive,
         apply: args.apply,
         reader: &mut stdin_buf,
+        origin: config.origin.as_deref(),
     };
 
     let result = crate::sync::run_file(&mut input).await;
@@ -559,7 +561,10 @@ async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
     let report = output::render_file_report(&result, format, verbose, args.apply)?;
     print!("{report}");
 
-    if args.apply && result.errors.is_empty() {
+    // Save whenever anything was applied, errors or not: every issue that was
+    // created is real, and dropping the state would orphan it and re-file it on
+    // the next run.
+    if args.apply {
         result.new_state.save(&state_path)?;
     }
 

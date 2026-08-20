@@ -56,6 +56,7 @@ providers:
         database_id: "25dc4188fa0e806c9dd1f4e7327751c5"
         prefix: TASK
         id_property: ID
+        id_property_type: unique_id # unique_id (default) | number
         title_property: Name
         status_property: Status
         labels_property: Labels
@@ -63,11 +64,19 @@ providers:
         assignee_property_type: people # people | rich_text
         due_property: Due
         priority_property: Priority
+        # Text property recording where the TODO lives, as `path:line`. Links to
+        # the line when `origin` is set at the top of this file.
+        location_property: Location
         done_statuses: ["Done", "Resolved"]
+      # A database holding several data sources cannot be addressed by
+      # `database_id` alone. Set `data_source_id` to name the one to use; tudu
+      # then talks to it through the 2025-09-03 Notion API.
       bugs:
         database_id: "26dc4188fa0e806c9dd1f4e7327751c6"
+        data_source_id: "27dc4188fa0e806c9dd1f4e7327751c7"
         prefix: BUG
         id_property: ID
+        id_property_type: unique_id # unique_id (default) | number
         title_property: Name
         status_property: State
         labels_property: Tags

@@ -132,6 +132,51 @@ pub struct NewIssue {
     /// Provider-specific properties (e.g. Notion `prop.X`, Jira `project`).
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
+    /// Where in the repository the TODO that asked for this issue lives.
+    #[serde(default)]
+    pub source: Option<IssueSource>,
+}
+
+/// The code location a filed issue came from.
+///
+/// An issue's title is only the TODO's comment text, which says nothing about
+/// where the TODO is. Providers that can record the location do; the rest
+/// ignore it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueSource {
+    /// Repository-relative path of the file holding the TODO.
+    pub file: String,
+    /// 1-based line number of the TODO.
+    pub line: usize,
+    /// Web URL for the line, when the repository origin is known.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+impl IssueSource {
+    /// Builds the source for a TODO at `file`:`line`, linking into `origin`
+    /// (`github.com/org/repo`) when one is configured.
+    ///
+    /// The link targets `HEAD` rather than a branch name so it follows the
+    /// repository's default branch without needing to be told which it is.
+    pub fn new(file: &std::path::Path, line: usize, origin: Option<&str>) -> Self {
+        let file = file.to_string_lossy().trim_start_matches("./").to_string();
+        let url = origin.filter(|o| !o.is_empty()).map(|origin| {
+            let origin = origin.trim_end_matches('/');
+            let scheme = if origin.starts_with("http") {
+                ""
+            } else {
+                "https://"
+            };
+            format!("{scheme}{origin}/blob/HEAD/{file}#L{line}")
+        });
+        Self { file, line, url }
+    }
+
+    /// The location as `path:line`, the form an editor can jump to.
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.file, self.line)
+    }
 }
 
 impl NewIssue {

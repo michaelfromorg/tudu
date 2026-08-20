@@ -32,9 +32,12 @@ use tudu::providers::{
 
 fn tasks_database() -> NotionDatabaseConfig {
     NotionDatabaseConfig {
+        data_source_id: None,
+        location_property: None,
         database_id: "db-tasks".to_string(),
         prefix: Some("TASK".to_string()),
         id_property: "ID".to_string(),
+        id_property_type: "unique_id".to_string(),
         title_property: "Name".to_string(),
         status_property: Some("Status".to_string()),
         labels_property: Some("Labels".to_string()),

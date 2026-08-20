@@ -42,7 +42,7 @@ use chrono::NaiveDate;
 use crate::config::{CloseOnTodoDelete, ClosedIssueAction, SyncConfig, SyncDirection, UpdateFrom};
 use crate::parser::syntax::find_todo;
 use crate::parser::{TodoAttributeValue, TodoItem, TodoReference};
-use crate::providers::{Issue, IssuePatch, NewIssue, ProviderRegistry, Route};
+use crate::providers::{Issue, IssuePatch, IssueSource, NewIssue, ProviderRegistry, Route};
 use crate::state::StateFile;
 
 /// Identifies a single TODO for the plan and writer.
@@ -312,6 +312,7 @@ pub async fn reconcile(
     state: &StateFile,
     policy: &SyncConfig,
     approval: Approval,
+    origin: Option<&str>,
 ) -> Plan {
     let mut plan = Plan::new();
     let mut seen_refs: Vec<String> = Vec::new();
@@ -334,7 +335,7 @@ pub async fn reconcile(
                     .unwrap_or_else(|| "default".to_string());
                 // VAL-CMD-032: a malformed attribute (e.g. an invalid due
                 // date) aborts the filing instead of being silently dropped.
-                match new_issue_for(todo, title.as_deref()) {
+                match new_issue_for(todo, title.as_deref(), origin) {
                     Ok(new_issue) => plan.actions.push(Action::Create {
                         target,
                         new_issue,
@@ -356,7 +357,7 @@ pub async fn reconcile(
                         .map(|entry| entry.name.clone())
                         .unwrap_or_else(|| "default".to_string());
                     // VAL-CMD-032: a malformed attribute aborts the filing.
-                    match new_issue_for(todo, None) {
+                    match new_issue_for(todo, None, origin) {
                         Ok(new_issue) => plan.actions.push(Action::Create {
                             target,
                             new_issue,
@@ -826,8 +827,13 @@ fn comment_text_for(todos: &[TodoItem], target: &TodoTarget) -> String {
 /// comment text after the colon. Attributes translate to labels, assignee,
 /// due, and provider-specific properties (VAL-SYNC-069). A malformed attribute
 /// (e.g. an invalid `due` date) is surfaced as an `Err` so the caller aborts
-/// the filing rather than silently dropping the value (VAL-CMD-032).
-pub(crate) fn new_issue_for(todo: &TodoItem, new_title: Option<&str>) -> Result<NewIssue, String> {
+/// the filing rather than silently dropping the value (VAL-CMD-032). `origin`
+/// is the repository the TODO lives in, used to link the recorded location.
+pub(crate) fn new_issue_for(
+    todo: &TodoItem,
+    new_title: Option<&str>,
+    origin: Option<&str>,
+) -> Result<NewIssue, String> {
     let title = new_title
         .map(str::to_string)
         .filter(|t| !t.is_empty())
@@ -839,6 +845,10 @@ pub(crate) fn new_issue_for(todo: &TodoItem, new_title: Option<&str>) -> Result<
         assignee: None,
         due: None,
         properties: BTreeMap::new(),
+        // The title is only the comment text, which says nothing about where
+        // the TODO lives; without the location a filed issue cannot be traced
+        // back to the code it came from.
+        source: Some(IssueSource::new(&todo.file_path, todo.line_number, origin)),
     };
     fill_from_attributes(todo, &mut |key, value| {
         apply_attribute_to_new_issue(&mut new, key, value)
@@ -1030,6 +1040,7 @@ mod tests {
             &state_with("TASK-1", Some("fix it"), Some("fix it")),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(matches!(plan.actions.last(), Some(Action::Noop { .. })));
@@ -1047,6 +1058,7 @@ mod tests {
             &StateFile::new(),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         match plan.actions.last() {
@@ -1066,6 +1078,7 @@ mod tests {
             &StateFile::new(),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         match plan.actions.last() {
@@ -1091,6 +1104,7 @@ mod tests {
             &StateFile::new(),
             &off,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1107,6 +1121,7 @@ mod tests {
             &StateFile::new(),
             &on,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1131,6 +1146,7 @@ mod tests {
             &state_with("TASK-1", Some("old"), Some("old")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         match plan.actions.last() {
@@ -1157,6 +1173,7 @@ mod tests {
             &state_with("TASK-1", Some("old"), Some("old")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         match plan.actions.last() {
@@ -1180,6 +1197,7 @@ mod tests {
             &state_with("TASK-1", Some("old"), Some("old")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1210,6 +1228,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1239,6 +1258,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1262,6 +1282,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1285,6 +1306,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1313,6 +1335,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1340,6 +1363,7 @@ mod tests {
             &state_with("TASK-1", Some("old"), Some("old")),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1365,6 +1389,7 @@ mod tests {
             &state_with("TASK-1", Some("old"), Some("old")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1395,6 +1420,7 @@ mod tests {
             &state_with("TASK-1", Some("old"), Some("old")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1416,6 +1442,7 @@ mod tests {
             &state_with("TASK-2", Some("old"), Some("old")),
             &p2,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1443,6 +1470,7 @@ mod tests {
             &state_with("TASK-1", Some("old"), Some("old")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1465,6 +1493,7 @@ mod tests {
             &state_with("TASK-2", Some("old"), Some("old")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1508,6 +1537,7 @@ mod tests {
             &state,
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         // bidir todo gets the rewrite; plain todo does not.
@@ -1549,6 +1579,7 @@ mod tests {
             &state,
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(plan.actions.iter().all(|a| !matches!(a, Action::RewriteComment { target, .. } if target.reference.as_deref() == Some("TASK-1"))));
@@ -1570,6 +1601,7 @@ mod tests {
             &state_with("TASK-1", Some("old"), Some("old")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(plan.drifts.iter().any(|d| d.kind == DriftKind::TextChanged));
@@ -1588,6 +1620,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1609,6 +1642,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1632,6 +1666,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1665,6 +1700,7 @@ mod tests {
             &StateFile::new(),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1686,6 +1722,7 @@ mod tests {
             &StateFile::new(),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(plan.actions.iter().all(|a| !matches!(
@@ -1715,6 +1752,7 @@ mod tests {
             &state,
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         let plan2 = reconcile(
@@ -1723,6 +1761,7 @@ mod tests {
             &state,
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert_eq!(plan1, plan2);
@@ -1743,6 +1782,7 @@ mod tests {
             &StateFile::new(),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         match plan.actions.last() {
@@ -1772,6 +1812,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1799,6 +1840,7 @@ mod tests {
             &state_with("TASK-1", Some("fix"), Some("fix")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1833,6 +1875,7 @@ mod tests {
             &StateFile::new(),
             &policy(),
             Approval::NonInteractive,
+            None,
         )
         .await;
         // No Create action is planned for the malformed TODO.
@@ -1876,6 +1919,7 @@ mod tests {
             &StateFile::new(),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1914,6 +1958,7 @@ mod tests {
             &state_with("TASK-1", Some("old"), Some("old")),
             &p,
             Approval::NonInteractive,
+            None,
         )
         .await;
         assert!(
@@ -1940,7 +1985,7 @@ mod tests {
     #[test]
     fn new_issue_for_invalid_due_date_returns_error() {
         let todo = todo_at("src/lib.rs", 3, "// TODO(new, due=2025-13-40): fix");
-        let err = new_issue_for(&todo, None).expect_err("bad due date should error");
+        let err = new_issue_for(&todo, None, None).expect_err("bad due date should error");
         assert!(err.contains("invalid due date"), "err: {err}");
         assert!(err.contains("2025-13-40"), "err: {err}");
     }
@@ -1950,7 +1995,7 @@ mod tests {
     #[test]
     fn new_issue_for_valid_due_date_is_ok() {
         let todo = todo_at("src/lib.rs", 3, "// TODO(new, due=2025-09-01): fix");
-        let new = new_issue_for(&todo, None).expect("valid due date should parse");
+        let new = new_issue_for(&todo, None, None).expect("valid due date should parse");
         assert_eq!(new.due, Some(NaiveDate::from_ymd_opt(2025, 9, 1).unwrap()));
     }
 }

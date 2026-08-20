@@ -817,6 +817,7 @@ mod tests {
                 props.insert("issuetype".to_string(), "Bug".to_string());
                 props
             },
+            source: None,
         };
         let created = provider.create(new).await.unwrap();
         assert_eq!(created.identifier, "PROJ-124");

@@ -177,6 +177,7 @@ providers:
         database_id: "25dc4188fa0e806c9dd1f4e7327751c5"
         prefix: TASK
         status_property: Status
+        location_property: Location
         done_statuses: ["Done", "Resolved"]
     default_database: tasks
 

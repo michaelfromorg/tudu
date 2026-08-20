@@ -1101,6 +1101,7 @@ mod tests {
             assignee: Some("user-uuid".to_string()),
             due: Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()),
             properties: std::collections::BTreeMap::new(),
+            source: None,
         };
         let created = provider.create(new).await.unwrap();
         assert_eq!(created.id, "new-uuid");
