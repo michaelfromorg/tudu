@@ -347,6 +347,12 @@ pub enum ProviderError {
     #[error("parse error: {0}")]
     Parse(String),
 
+    /// A name in a TODO (label, assignee, status, team) matches nothing in
+    /// the tracker, so no request was sent. The message says what was looked
+    /// for and what exists.
+    #[error("{0}")]
+    UnknownName(String),
+
     /// The provider was asked to do something it does not support yet.
     #[error("not implemented for this provider: {0}")]
     Unsupported(String),

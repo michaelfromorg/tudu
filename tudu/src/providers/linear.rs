@@ -84,18 +84,17 @@ mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {
   }
 }";
 
-/// The GraphQL query used to discover a team's workflow states when closing.
-const WORKFLOW_STATES_QUERY: &str = "\
-query TeamStates($id: String!) {
+/// Fetches what a team's names resolve against: its workflow states, the
+/// labels its issues can carry (workspace labels included) and its members.
+/// `team(id:)` accepts a team key (`ENG`) or a UUID.
+const TEAM_DIRECTORY_QUERY: &str = "\
+query TeamDirectory($id: String!) {
   team(id: $id) {
     id
-    states {
-      nodes {
-        id
-        name
-        type
-      }
-    }
+    key
+    states { nodes { id name type } }
+    labels(first: 250) { nodes { id name } }
+    members(first: 250) { nodes { id name displayName email } }
   }
 }";
 
@@ -247,27 +246,140 @@ struct IssueUpdatePayload {
     issue: Option<LinearIssue>,
 }
 
-/// The `team.states` query payload.
-#[derive(Debug, Default, Deserialize, serde::Serialize)]
-struct TeamStatesPayload {
+/// The payload of [`TEAM_DIRECTORY_QUERY`].
+#[derive(Debug, Default, Deserialize)]
+struct TeamDirectoryPayload {
     #[serde(default)]
-    team: Option<TeamStates>,
+    team: Option<TeamDirectory>,
 }
 
-/// The `team { states { nodes } }` shape.
-#[derive(Debug, Default, Deserialize, serde::Serialize)]
-struct TeamStates {
-    #[serde(default)]
+/// A GraphQL connection's `nodes`.
+#[derive(Debug, Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+
+impl<T> Default for Nodes<T> {
+    fn default() -> Self {
+        Self { nodes: Vec::new() }
+    }
+}
+
+/// A member of a team, as an assignee is matched against.
+#[derive(Debug, Default, Deserialize)]
+struct LinearMember {
     id: String,
     #[serde(default)]
-    states: LinearStateConnection,
+    name: String,
+    #[serde(default, rename = "displayName")]
+    display_name: String,
+    #[serde(default)]
+    email: String,
 }
 
-/// A paginated connection of workflow states.
-#[derive(Debug, Default, Deserialize, serde::Serialize)]
-struct LinearStateConnection {
+/// A team and the names its issues use. Linear's mutations take UUIDs for
+/// the team, labels, assignee and state, while TODOs name them
+/// (`labels=Bug`, `assignee=@alice`, `status="In Progress"`); this is where
+/// one becomes the other.
+#[derive(Debug, Default, Deserialize)]
+struct TeamDirectory {
+    id: String,
     #[serde(default)]
-    nodes: Vec<LinearState>,
+    key: String,
+    #[serde(default)]
+    states: Nodes<LinearState>,
+    #[serde(default)]
+    labels: Nodes<LinearLabel>,
+    #[serde(default)]
+    members: Nodes<LinearMember>,
+}
+
+impl TeamDirectory {
+    /// The UUID of the label called `name` (any case), or `name` itself when
+    /// it is already a UUID.
+    fn label_id(&self, name: &str) -> Result<String, ProviderError> {
+        self.resolve("label", name, &self.labels.nodes, |label| {
+            (&label.id, vec![&label.name])
+        })
+    }
+
+    /// The UUID of the member whose display name, full name or email is
+    /// `who` (any case), or `who` itself when it is already a UUID.
+    fn member_id(&self, who: &str) -> Result<String, ProviderError> {
+        self.resolve("member", who, &self.members.nodes, |member| {
+            (
+                &member.id,
+                vec![&member.display_name, &member.name, &member.email],
+            )
+        })
+    }
+
+    /// The UUID of the workflow state called `name` (any case), or `name`
+    /// itself when it is already a UUID.
+    fn state_id(&self, name: &str) -> Result<String, ProviderError> {
+        self.resolve("workflow state", name, &self.states.nodes, |state| {
+            (&state.id, vec![&state.name])
+        })
+    }
+
+    /// The UUID of the first workflow state of `state_type` (`completed`,
+    /// `canceled`, ...).
+    fn state_of_type(&self, state_type: &str) -> Result<String, ProviderError> {
+        self.states
+            .nodes
+            .iter()
+            .find(|state| state.r#type == state_type)
+            .map(|state| state.id.clone())
+            .ok_or_else(|| {
+                ProviderError::Unsupported(format!(
+                    "no '{state_type}' workflow state for linear team '{}'",
+                    self.key
+                ))
+            })
+    }
+
+    /// Finds the item one of whose names is `value`. `fields` gives an
+    /// item's id and its names, the first name being the one listed when
+    /// nothing matches.
+    fn resolve<T>(
+        &self,
+        what: &str,
+        value: &str,
+        items: &[T],
+        fields: impl Fn(&T) -> (&String, Vec<&String>),
+    ) -> Result<String, ProviderError> {
+        if is_uuid(value) {
+            return Ok(value.to_string());
+        }
+        let wanted = value.to_lowercase();
+        if let Some(item) = items.iter().find(|item| {
+            fields(item)
+                .1
+                .iter()
+                .any(|name| name.to_lowercase() == wanted)
+        }) {
+            return Ok(fields(item).0.clone());
+        }
+        let known: Vec<&str> = items
+            .iter()
+            .map(|item| fields(item).1[0].as_str())
+            .collect();
+        Err(ProviderError::UnknownName(format!(
+            "no linear {what} '{value}' in team {}; known: {}",
+            self.key,
+            known.join(", ")
+        )))
+    }
+}
+
+/// Whether `value` is a UUID (`8-4-4-4-12` hex digits), the form Linear's
+/// mutations take for every id.
+fn is_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.char_indices().all(|(index, c)| match index {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
 }
 
 /// A Linear-backed issue provider bound to a single team.
@@ -275,6 +387,9 @@ pub struct LinearProvider {
     client: reqwest::Client,
     base_url: String,
     team: Option<String>,
+    /// Team directories by team key and by UUID, so filing many TODOs looks
+    /// each team up once.
+    teams: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<TeamDirectory>>>,
     /// How rate limits and transient server errors are retried.
     retry: RetryPolicy,
 }
@@ -310,6 +425,7 @@ impl LinearProvider {
             client,
             base_url: config.base_url().trim_end_matches('/').to_string(),
             team: config.team.clone(),
+            teams: Default::default(),
             retry: RetryPolicy::default(),
         })
     }
@@ -409,6 +525,56 @@ impl LinearProvider {
             url,
             raw,
         }
+    }
+
+    /// The directory of the team named by `team`, a key (`ENG`) or a UUID.
+    async fn team_directory(
+        &self,
+        team: &str,
+    ) -> Result<std::sync::Arc<TeamDirectory>, ProviderError> {
+        if let Some(directory) = self.teams.lock().unwrap().get(team) {
+            return Ok(directory.clone());
+        }
+        let unknown = |detail: &str| {
+            ProviderError::UnknownName(format!(
+                "no linear team '{team}'; check `team` in the config ({detail})"
+            ))
+        };
+        let payload: TeamDirectoryPayload = match self
+            .graphql(TEAM_DIRECTORY_QUERY, serde_json::json!({ "id": team }))
+            .await
+        {
+            Ok(payload) => payload,
+            // Linear answers an unknown key or UUID with "Entity not found: Team".
+            Err(ProviderError::ApiError { message, .. }) => return Err(unknown(&message)),
+            Err(error) => return Err(error),
+        };
+        let directory =
+            std::sync::Arc::new(payload.team.ok_or_else(|| unknown("no team in response"))?);
+        let mut teams = self.teams.lock().unwrap();
+        teams.insert(team.to_string(), directory.clone());
+        teams.insert(directory.id.clone(), directory.clone());
+        Ok(directory)
+    }
+
+    /// The directory of the team an existing issue belongs to, which may not
+    /// be the configured team.
+    async fn issue_team_directory(
+        &self,
+        identifier: &str,
+    ) -> Result<std::sync::Arc<TeamDirectory>, ProviderError> {
+        let issue = self.fetch_issue(identifier).await?;
+        let team_id = issue
+            .raw
+            .get("team")
+            .and_then(|team| team.get("id"))
+            .and_then(|id| id.as_str())
+            .ok_or_else(|| {
+                ProviderError::Unsupported(format!(
+                    "cannot resolve team for linear issue '{identifier}'"
+                ))
+            })?;
+        self.team_directory(team_id).await
     }
 
     /// Sends a GraphQL request and maps the response.
@@ -552,48 +718,6 @@ impl LinearProvider {
         })?;
         Ok(self.issue_from_response(issue))
     }
-
-    /// Discovers a workflow state ID of the requested `type` for the issue's
-    /// team.
-    ///
-    /// `target_type` is `"completed"` or `"canceled"`. The team is resolved
-    /// from the fetched issue's `team.id` field, which is authoritative
-    /// regardless of any configured team key.
-    async fn resolve_close_state(
-        &self,
-        identifier: &str,
-        target_type: &str,
-    ) -> Result<String, ProviderError> {
-        let issue = self.fetch_issue(identifier).await?;
-        let team_id = issue
-            .raw
-            .get("team")
-            .and_then(|team| team.get("id"))
-            .and_then(|id| id.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| {
-                ProviderError::Unsupported(format!(
-                    "cannot resolve team for linear issue '{identifier}'"
-                ))
-            })?;
-
-        let variables = serde_json::json!({ "id": team_id });
-        let payload: TeamStatesPayload = self.graphql(WORKFLOW_STATES_QUERY, variables).await?;
-        let team = payload
-            .team
-            .ok_or_else(|| ProviderError::NotFound(format!("linear team '{team_id}' not found")))?;
-        let state = team
-            .states
-            .nodes
-            .into_iter()
-            .find(|state| state.r#type == target_type)
-            .ok_or_else(|| {
-                ProviderError::Unsupported(format!(
-                    "no '{target_type}' workflow state for linear team '{team_id}'"
-                ))
-            })?;
-        Ok(state.id)
-    }
 }
 
 /// The `data` object of the `issue` query.
@@ -656,7 +780,7 @@ impl IssueProvider for LinearProvider {
     }
 
     async fn create(&self, new: NewIssue) -> Result<Issue, ProviderError> {
-        let team_id = new
+        let team = new
             .properties
             .get("teamId")
             .cloned()
@@ -668,9 +792,14 @@ impl IssueProvider for LinearProvider {
                 )
             })?;
 
+        let directory = self.team_directory(&team).await?;
+
         let mut input = serde_json::Map::new();
         input.insert("title".to_string(), serde_json::Value::String(new.title));
-        input.insert("teamId".to_string(), serde_json::Value::String(team_id));
+        input.insert(
+            "teamId".to_string(),
+            serde_json::Value::String(directory.id.clone()),
+        );
         if let Some(description) = new.description {
             input.insert(
                 "description".to_string(),
@@ -678,15 +807,17 @@ impl IssueProvider for LinearProvider {
             );
         }
         if !new.labels.is_empty() {
-            input.insert(
-                "labelIds".to_string(),
-                serde_json::to_value(&new.labels).unwrap_or(serde_json::Value::Null),
-            );
+            let label_ids = new
+                .labels
+                .iter()
+                .map(|label| directory.label_id(label))
+                .collect::<Result<Vec<_>, _>>()?;
+            input.insert("labelIds".to_string(), serde_json::json!(label_ids));
         }
         if let Some(assignee) = new.assignee {
             input.insert(
                 "assigneeId".to_string(),
-                serde_json::Value::String(assignee),
+                serde_json::Value::String(directory.member_id(&assignee)?),
             );
         }
         if let Some(due) = new.due {
@@ -695,12 +826,14 @@ impl IssueProvider for LinearProvider {
                 serde_json::Value::String(due.format("%Y-%m-%d").to_string()),
             );
         }
-        // Allow a configured initial state (e.g. a "Triage" state id).
-        if let Some(state_id) = new.properties.get("stateId") {
-            input.insert(
-                "stateId".to_string(),
-                serde_json::Value::String(state_id.clone()),
-            );
+        // A `stateId` property is a state UUID; a `status` attribute names one.
+        let state_id = match (new.properties.get("stateId"), new.properties.get("status")) {
+            (Some(state_id), _) => Some(state_id.clone()),
+            (None, Some(status)) => Some(directory.state_id(status)?),
+            (None, None) => None,
+        };
+        if let Some(state_id) = state_id {
+            input.insert("stateId".to_string(), serde_json::Value::String(state_id));
         }
 
         let variables = serde_json::json!({ "input": serde_json::Value::Object(input) });
@@ -724,15 +857,31 @@ impl IssueProvider for LinearProvider {
             ProviderError::NotFound(format!("reference '{id}' is not a linear issue identifier"))
         })?;
 
+        let state_property = patch.properties.get("stateId").cloned();
+        let names_something = patch.labels.is_some()
+            || patch.assignee.as_deref().is_some_and(|who| !who.is_empty())
+            || (state_property.is_none() && patch.status.is_some());
+        let directory = if names_something {
+            Some(self.issue_team_directory(&identifier).await?)
+        } else {
+            None
+        };
+        let directory = || {
+            directory
+                .as_deref()
+                .expect("fetched when the patch names something")
+        };
+
         let mut input = serde_json::Map::new();
         if let Some(title) = patch.title {
             input.insert("title".to_string(), serde_json::Value::String(title));
         }
         if let Some(labels) = patch.labels {
-            input.insert(
-                "labelIds".to_string(),
-                serde_json::to_value(&labels).unwrap_or(serde_json::Value::Null),
-            );
+            let label_ids = labels
+                .iter()
+                .map(|label| directory().label_id(label))
+                .collect::<Result<Vec<_>, _>>()?;
+            input.insert("labelIds".to_string(), serde_json::json!(label_ids));
         }
         if let Some(description) = patch.properties.get("description") {
             input.insert(
@@ -746,16 +895,13 @@ impl IssueProvider for LinearProvider {
                 serde_json::Value::String(due.format("%Y-%m-%d").to_string()),
             );
         }
-        if let Some(state_id) = patch
-            .properties
-            .get("stateId")
-            .map(String::as_str)
-            .or(patch.status.as_deref())
-        {
-            input.insert(
-                "stateId".to_string(),
-                serde_json::Value::String(state_id.to_string()),
-            );
+        let state_id = match (state_property, patch.status) {
+            (Some(state_id), _) => Some(state_id),
+            (None, Some(status)) => Some(directory().state_id(&status)?),
+            (None, None) => None,
+        };
+        if let Some(state_id) = state_id {
+            input.insert("stateId".to_string(), serde_json::Value::String(state_id));
         }
         // Assignee: an explicit empty string means "unassign" and must be
         // serialized as JSON null (Linear rejects an empty-string assigneeId).
@@ -763,7 +909,7 @@ impl IssueProvider for LinearProvider {
             let value = if assignee.is_empty() {
                 serde_json::Value::Null
             } else {
-                serde_json::Value::String(assignee)
+                serde_json::Value::String(directory().member_id(&assignee)?)
             };
             input.insert("assigneeId".to_string(), value);
         }
@@ -800,7 +946,10 @@ impl IssueProvider for LinearProvider {
             CloseReason::Completed | CloseReason::Duplicate => "completed",
         };
 
-        let state_id = self.resolve_close_state(&identifier, target_type).await?;
+        let state_id = self
+            .issue_team_directory(&identifier)
+            .await?
+            .state_of_type(target_type)?;
 
         let variables = serde_json::json!({
             "id": identifier,
@@ -882,6 +1031,57 @@ mod tests {
         LinearProvider::new(&config).expect("provider builds")
     }
 
+    /// Answers the team directory lookup for `team` (a key or UUID) with team
+    /// ENG: labels Bug and urgent, member alice, and the usual states.
+    async fn mount_team_directory(server: &MockServer, team: &str) {
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(serde_json::json!({
+                "query": TEAM_DIRECTORY_QUERY,
+                "variables": { "id": team }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "team": {
+                    "id": "team-uuid",
+                    "key": "ENG",
+                    "states": { "nodes": [
+                        { "id": "state-todo", "name": "Todo", "type": "unstarted" },
+                        { "id": "state-progress", "name": "In Progress", "type": "started" },
+                        { "id": "state-done", "name": "Done", "type": "completed" }
+                    ] },
+                    "labels": { "nodes": [
+                        { "id": "label-bug", "name": "Bug" },
+                        { "id": "label-urgent", "name": "urgent" }
+                    ] },
+                    "members": { "nodes": [
+                        { "id": "user-alice", "name": "Alice Liddell", "displayName": "alice", "email": "alice@example.com" }
+                    ] }
+                } }
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// A directory with no network behind it, for testing name resolution.
+    fn directory() -> TeamDirectory {
+        serde_json::from_value(serde_json::json!({
+            "id": "team-uuid",
+            "key": "ENG",
+            "states": { "nodes": [
+                { "id": "state-progress", "name": "In Progress", "type": "started" },
+                { "id": "state-done", "name": "Done", "type": "completed" }
+            ] },
+            "labels": { "nodes": [
+                { "id": "label-bug", "name": "Bug" },
+                { "id": "label-feature", "name": "Feature" }
+            ] },
+            "members": { "nodes": [
+                { "id": "user-alice", "name": "Alice Liddell", "displayName": "alice", "email": "alice@example.com" }
+            ] }
+        }))
+        .expect("directory parses")
+    }
+
     /// A representative Linear `issue` query response body.
     fn issue_body(identifier: &str, state_type: &str) -> serde_json::Value {
         serde_json::json!({
@@ -900,6 +1100,169 @@ mod tests {
                 }
             }
         })
+    }
+
+    /// Answers the `issue` query for `identifier`; the issue is in team ENG.
+    async fn mount_issue(server: &MockServer, identifier: &str) {
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(serde_json::json!({
+                "query": GET_ISSUE_QUERY,
+                "variables": { "id": identifier }
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_body(identifier, "started")),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// The `issueUpdate` response for LIN-123.
+    fn updated_issue_body() -> serde_json::Value {
+        serde_json::json!({
+            "data": { "issueUpdate": { "success": true, "issue": {
+                "id": "uuid-1234", "identifier": "LIN-123", "title": "t",
+                "state": { "id": "state-progress", "name": "In Progress", "type": "started" }
+            } } }
+        })
+    }
+
+    #[test]
+    fn directory_matches_a_label_name_in_any_case() {
+        assert_eq!(directory().label_id("bug").unwrap(), "label-bug");
+    }
+
+    #[test]
+    fn directory_passes_a_uuid_through() {
+        let id = "47f260ee-d98c-4d22-86de-fd6bf834b1cb";
+
+        assert_eq!(directory().label_id(id).unwrap(), id);
+    }
+
+    #[test]
+    fn directory_lists_known_labels_for_an_unknown_one() {
+        let error = directory().label_id("Bugz").unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "no linear label 'Bugz' in team ENG; known: Bug, Feature"
+        );
+    }
+
+    #[test]
+    fn directory_matches_a_member_by_display_name() {
+        assert_eq!(directory().member_id("alice").unwrap(), "user-alice");
+    }
+
+    #[test]
+    fn directory_matches_a_member_by_full_name() {
+        assert_eq!(
+            directory().member_id("alice liddell").unwrap(),
+            "user-alice"
+        );
+    }
+
+    #[test]
+    fn directory_matches_a_member_by_email() {
+        assert_eq!(
+            directory().member_id("Alice@Example.com").unwrap(),
+            "user-alice"
+        );
+    }
+
+    #[test]
+    fn directory_matches_a_state_name() {
+        assert_eq!(
+            directory().state_id("in progress").unwrap(),
+            "state-progress"
+        );
+    }
+
+    #[test]
+    fn directory_finds_a_state_by_type() {
+        assert_eq!(
+            directory().state_of_type("completed").unwrap(),
+            "state-done"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_sends_the_state_a_status_names() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(serde_json::json!({
+                "query": ISSUE_UPDATE_MUTATION,
+                "variables": { "id": "LIN-123", "input": { "stateId": "state-progress" } }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(updated_issue_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_issue(&server, "LIN-123").await;
+        mount_team_directory(&server, "team-uuid").await;
+        let provider = provider_at(&server);
+        let patch = IssuePatch {
+            status: Some("In Progress".to_string()),
+            ..IssuePatch::default()
+        };
+
+        provider.update("LIN-123", patch).await.unwrap();
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn update_sends_the_member_an_assignee_names() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(serde_json::json!({
+                "query": ISSUE_UPDATE_MUTATION,
+                "variables": { "id": "LIN-123", "input": { "assigneeId": "user-alice" } }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(updated_issue_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_issue(&server, "LIN-123").await;
+        mount_team_directory(&server, "team-uuid").await;
+        let provider = provider_at(&server);
+        let patch = IssuePatch {
+            assignee: Some("alice@example.com".to_string()),
+            ..IssuePatch::default()
+        };
+
+        provider.update("LIN-123", patch).await.unwrap();
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn create_rejects_an_unknown_label_without_creating() {
+        let server = MockServer::start().await;
+        mount_team_directory(&server, "ENG").await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(
+                serde_json::json!({ "query": ISSUE_CREATE_MUTATION }),
+            ))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server);
+        let new = NewIssue {
+            labels: vec!["Bugz".to_string()],
+            ..NewIssue::from_title("Title")
+        };
+
+        let error = provider.create(new).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "no linear label 'Bugz' in team ENG; known: Bug, urgent"
+        );
     }
 
     #[tokio::test]
@@ -1108,10 +1471,11 @@ mod tests {
             "variables": {
                 "input": {
                     "title": "Issue title",
-                    "teamId": "ENG",
+                    "teamId": "team-uuid",
                     "description": "Issue description",
-                    "labelIds": ["bug", "backend"],
-                    "assigneeId": "user-uuid",
+                    "labelIds": ["label-bug", "label-urgent"],
+                    "assigneeId": "user-alice",
+                    "stateId": "state-progress",
                     "dueDate": "2025-12-31"
                 }
             }
@@ -1136,15 +1500,16 @@ mod tests {
             })))
             .mount(&server)
             .await;
+        mount_team_directory(&server, "ENG").await;
 
         let provider = provider_at(&server);
         let new = NewIssue {
             title: "Issue title".to_string(),
             description: Some("Issue description".to_string()),
-            labels: vec!["bug".to_string(), "backend".to_string()],
-            assignee: Some("user-uuid".to_string()),
+            labels: vec!["bug".to_string(), "urgent".to_string()],
+            assignee: Some("alice".to_string()),
             due: Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()),
-            properties: std::collections::BTreeMap::new(),
+            properties: [("status".to_string(), "In Progress".to_string())].into(),
             source: None,
         };
         let created = provider.create(new).await.unwrap();
@@ -1159,17 +1524,90 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/graphql"))
+            .and(body_partial_json(
+                serde_json::json!({ "query": ISSUE_CREATE_MUTATION }),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data": { "issueCreate": { "success": false, "issue": null } }
             })))
             .mount(&server)
             .await;
+        mount_team_directory(&server, "ENG").await;
         let provider = provider_at(&server);
         let error = provider
             .create(NewIssue::from_title("Title"))
             .await
             .unwrap_err();
         assert!(matches!(error, ProviderError::ApiError { status: 200, .. }));
+    }
+
+    #[tokio::test]
+    async fn create_looks_up_the_team_once_for_many_issues() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(
+                serde_json::json!({ "query": TEAM_DIRECTORY_QUERY }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "team": { "id": "team-uuid", "key": "ENG" } }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(serde_json::json!({
+                "query": ISSUE_CREATE_MUTATION,
+                "variables": { "input": { "teamId": "team-uuid" } }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "issueCreate": { "success": true, "issue": {
+                    "id": "new-uuid", "identifier": "ENG-1", "title": "Title"
+                } } }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server);
+
+        provider
+            .create(NewIssue::from_title("First"))
+            .await
+            .unwrap();
+        provider
+            .create(NewIssue::from_title("Second"))
+            .await
+            .unwrap();
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn create_reports_an_unknown_team() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": null,
+                "errors": [ {
+                    "message": "Entity not found: Team",
+                    "extensions": { "code": "INPUT_ERROR" }
+                } ]
+            })))
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server);
+
+        let error = provider
+            .create(NewIssue::from_title("Title"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "no linear team 'ENG'; check `team` in the config (Entity not found: Team)"
+        );
     }
 
     #[tokio::test]
@@ -1199,7 +1637,7 @@ mod tests {
                 "id": "LIN-123",
                 "input": {
                     "title": "Updated title",
-                    "labelIds": ["bug", "urgent"]
+                    "labelIds": ["label-bug", "label-urgent"]
                 }
             }
         });
@@ -1223,11 +1661,13 @@ mod tests {
             })))
             .mount(&server)
             .await;
+        mount_issue(&server, "LIN-123").await;
+        mount_team_directory(&server, "team-uuid").await;
 
         let provider = provider_at(&server);
         let patch = IssuePatch {
             title: Some("Updated title".to_string()),
-            labels: Some(vec!["bug".to_string(), "urgent".to_string()]),
+            labels: Some(vec!["Bug".to_string(), "urgent".to_string()]),
             ..IssuePatch::default()
         };
         let updated = provider.update("lin:LIN-123", patch).await.unwrap();
@@ -1324,7 +1764,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/graphql"))
             .and(body_partial_json(serde_json::json!({
-                "query": WORKFLOW_STATES_QUERY,
+                "query": TEAM_DIRECTORY_QUERY,
                 "variables": { "id": "team-uuid" }
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1396,7 +1836,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/graphql"))
             .and(body_partial_json(serde_json::json!({
-                "query": WORKFLOW_STATES_QUERY,
+                "query": TEAM_DIRECTORY_QUERY,
                 "variables": { "id": "team-uuid" }
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1466,7 +1906,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/graphql"))
             .and(body_partial_json(serde_json::json!({
-                "query": WORKFLOW_STATES_QUERY,
+                "query": TEAM_DIRECTORY_QUERY,
                 "variables": { "id": "team-uuid" }
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({

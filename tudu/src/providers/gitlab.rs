@@ -261,13 +261,18 @@ impl GitlabProvider {
         Ok(self.issue_from_response(payload))
     }
 
-    /// Parses an assignee identifier into a GitLab user ID, when it looks
-    /// numeric. Non-numeric assignees are ignored with a clear error.
-    fn parse_assignee_id(assignee: &str) -> Result<i64, ProviderError> {
-        assignee.parse::<i64>().map_err(|_| {
-            ProviderError::Unsupported(format!(
-                "gitlab assignee must be a numeric user ID; got '{assignee}'"
-            ))
+    /// The user ID for an assignee: a username (`alice`, as in
+    /// `assignee=@alice`) is looked up; a numeric user ID is used as is.
+    async fn assignee_id(&self, assignee: &str) -> Result<i64, ProviderError> {
+        if let Ok(id) = assignee.parse::<i64>() {
+            return Ok(id);
+        }
+        let url = format!("{}/users", self.base_url);
+        let request = self.client.get(&url).query(&[("username", assignee)]);
+        let response = self.send(request, reqwest::StatusCode::OK).await?;
+        let users: Vec<GitlabUser> = response.json().await.map_err(ProviderError::from)?;
+        users.first().and_then(|user| user.id).ok_or_else(|| {
+            ProviderError::UnknownName(format!("no gitlab user with username '{assignee}'"))
         })
     }
 }
@@ -310,7 +315,7 @@ impl IssueProvider for GitlabProvider {
             body["labels"] = serde_json::Value::String(new.labels.join(","));
         }
         if let Some(assignee) = new.assignee {
-            let id = Self::parse_assignee_id(&assignee)?;
+            let id = self.assignee_id(&assignee).await?;
             body["assignee_ids"] = serde_json::Value::Array(vec![serde_json::Value::Number(
                 serde_json::Number::from(id),
             )]);
@@ -352,7 +357,7 @@ impl IssueProvider for GitlabProvider {
                     )]),
                 );
             } else {
-                let assignee_id = Self::parse_assignee_id(&assignee)?;
+                let assignee_id = self.assignee_id(&assignee).await?;
                 body.insert(
                     "assignee_ids".to_string(),
                     serde_json::Value::Array(vec![serde_json::Value::Number(
@@ -698,16 +703,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_rejects_non_numeric_assignee() {
+    async fn create_assigns_the_user_a_username_names() {
         let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users"))
+            .and(query_param("username", "alice"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{ "id": 42, "username": "alice" }])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/projects/group%2Fproject/issues"))
+            .and(body_partial_json(
+                serde_json::json!({ "assignee_ids": [42] }),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(issue_response(1, "opened")))
+            .expect(1)
+            .mount(&server)
+            .await;
         let provider = provider_at(&server);
         let new = NewIssue {
             title: "With assignee".to_string(),
             assignee: Some("alice".to_string()),
             ..NewIssue::default()
         };
+
+        provider.create(new).await.unwrap();
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn create_reports_an_unknown_username() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server);
+        let new = NewIssue {
+            title: "With assignee".to_string(),
+            assignee: Some("nobody".to_string()),
+            ..NewIssue::default()
+        };
+
         let error = provider.create(new).await.unwrap_err();
-        assert!(matches!(error, ProviderError::Unsupported(_)));
+
+        assert_eq!(error.to_string(), "no gitlab user with username 'nobody'");
     }
 
     #[tokio::test]

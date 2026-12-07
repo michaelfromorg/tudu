@@ -256,6 +256,23 @@ impl JiraProvider {
         }
     }
 
+    /// The account ID for an assignee. A display name or email (as in
+    /// `assignee=@alice`) is looked up among the users assignable in the
+    /// project; an account ID is used as is.
+    async fn account_id(&self, assignee: &str) -> Result<String, ProviderError> {
+        if is_account_id(assignee) {
+            return Ok(assignee.to_string());
+        }
+        let url = format!("{}/user/assignable/search", self.base_url);
+        let request = self
+            .client
+            .get(&url)
+            .query(&[("project", self.project.as_str()), ("query", assignee)]);
+        let response = self.send(request, reqwest::StatusCode::OK).await?;
+        let users: Vec<JiraUser> = response.json().await.map_err(ProviderError::from)?;
+        pick_user(assignee, &users, &self.project)
+    }
+
     /// Sends a request and maps the response status to a [`ProviderError`]
     /// when it is not `expected`. A 204 response is allowed when `expected`
     /// is `NO_CONTENT`.
@@ -399,7 +416,7 @@ impl IssueProvider for JiraProvider {
         if let Some(assignee) = new.assignee {
             fields.insert(
                 "assignee".to_string(),
-                serde_json::json!({ "accountId": assignee }),
+                serde_json::json!({ "accountId": self.account_id(&assignee).await? }),
             );
         }
         if let Some(description) = new.description {
@@ -462,7 +479,7 @@ impl IssueProvider for JiraProvider {
                 // The documented unassign sentinel.
                 "-1".to_string()
             } else {
-                assignee
+                self.account_id(&assignee).await?
             };
             let url = format!("{}/issue/{key}/assignee", self.base_url);
             let body = serde_json::json!({ "accountId": account_id });
@@ -529,6 +546,56 @@ impl IssueProvider for JiraProvider {
     }
 }
 
+/// A user from Jira's user search.
+#[derive(Debug, Deserialize)]
+struct JiraUser {
+    #[serde(rename = "accountId")]
+    account_id: String,
+    #[serde(default, rename = "displayName")]
+    display_name: String,
+    /// Hidden unless the user's privacy settings allow it.
+    #[serde(default, rename = "emailAddress")]
+    email: Option<String>,
+}
+
+/// Whether `value` is an Atlassian account ID: `<digits>:<uuid>`, or the
+/// older 24 hex digits.
+fn is_account_id(value: &str) -> bool {
+    let new_form = value.split_once(':').is_some_and(|(site, id)| {
+        !site.is_empty() && site.bytes().all(|b| b.is_ascii_digit()) && id.len() == 36
+    });
+    let old_form = value.len() == 24 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    new_form || old_form
+}
+
+/// Chooses the user `assignee` means from a search, which matches prefixes
+/// of names and emails: an exact display name or email wins, and otherwise
+/// the search must have found exactly one user.
+fn pick_user(assignee: &str, users: &[JiraUser], project: &str) -> Result<String, ProviderError> {
+    let wanted = assignee.to_lowercase();
+    let exact = users.iter().find(|user| {
+        user.display_name.to_lowercase() == wanted
+            || user
+                .email
+                .as_deref()
+                .is_some_and(|email| email.to_lowercase() == wanted)
+    });
+    match (exact, users) {
+        (Some(user), _) => Ok(user.account_id.clone()),
+        (None, [only]) => Ok(only.account_id.clone()),
+        (None, []) => Err(ProviderError::UnknownName(format!(
+            "no jira user '{assignee}' can be assigned in project {project}"
+        ))),
+        (None, many) => {
+            let names: Vec<&str> = many.iter().map(|user| user.display_name.as_str()).collect();
+            Err(ProviderError::UnknownName(format!(
+                "jira user '{assignee}' is ambiguous in project {project}: {}",
+                names.join(", ")
+            )))
+        }
+    }
+}
+
 /// The minimal 201 response from `POST /rest/api/3/issue`.
 #[derive(Debug, Deserialize)]
 struct CreatedIssue {
@@ -561,7 +628,7 @@ mod tests {
     use wiremock::Mock;
     use wiremock::MockServer;
     use wiremock::ResponseTemplate;
-    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 
     fn config_at(server: &MockServer) -> JiraConfig {
         JiraConfig {
@@ -963,6 +1030,120 @@ mod tests {
         let updated = provider_at(&server).update("jira:PROJ-456", patch).await;
 
         assert_eq!(updated.unwrap().identifier, "PROJ-456");
+    }
+
+    fn user(account_id: &str, display_name: &str, email: Option<&str>) -> JiraUser {
+        JiraUser {
+            account_id: account_id.to_string(),
+            display_name: display_name.to_string(),
+            email: email.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn pick_user_prefers_an_exact_display_name() {
+        let users = [user("a1", "Alice Smith", None), user("a2", "Alice", None)];
+
+        assert_eq!(pick_user("alice", &users, "PROJ").unwrap(), "a2");
+    }
+
+    #[test]
+    fn pick_user_matches_an_email() {
+        let users = [
+            user("a1", "Alice Smith", Some("alice@example.com")),
+            user("a2", "Alicia", None),
+        ];
+
+        assert_eq!(
+            pick_user("Alice@Example.com", &users, "PROJ").unwrap(),
+            "a1"
+        );
+    }
+
+    #[test]
+    fn pick_user_takes_a_single_prefix_match() {
+        let users = [user("a1", "Alice Smith", None)];
+
+        assert_eq!(pick_user("alice", &users, "PROJ").unwrap(), "a1");
+    }
+
+    #[test]
+    fn pick_user_lists_candidates_when_ambiguous() {
+        let users = [
+            user("a1", "Alice Smith", None),
+            user("a2", "Alice Jones", None),
+        ];
+
+        let error = pick_user("alice", &users, "PROJ").unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "jira user 'alice' is ambiguous in project PROJ: Alice Smith, Alice Jones"
+        );
+    }
+
+    #[test]
+    fn pick_user_reports_no_match() {
+        let error = pick_user("nobody", &[], "PROJ").unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "no jira user 'nobody' can be assigned in project PROJ"
+        );
+    }
+
+    #[test]
+    fn current_account_ids_are_recognized() {
+        assert!(is_account_id("712020:0d691410-c426-49db-b709-cf4a71e34c58"));
+    }
+
+    #[test]
+    fn legacy_account_ids_are_recognized() {
+        assert!(is_account_id("5b109f2e9729b51b54dc274d"));
+    }
+
+    #[test]
+    fn names_are_not_account_ids() {
+        assert!(!is_account_id("alice"));
+    }
+
+    #[tokio::test]
+    async fn update_assigns_the_user_a_name_finds() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("project", "PROJ"))
+            .and(query_param("query", "Alice"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "accountId": "712020:0d691410-c426-49db-b709-cf4a71e34c58", "displayName": "Alice" }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-456/assignee"))
+            .and(body_partial_json(serde_json::json!({
+                "accountId": "712020:0d691410-c426-49db-b709-cf4a71e34c58"
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-456", "indeterminate")),
+            )
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server);
+        let patch = IssuePatch {
+            assignee: Some("Alice".to_string()),
+            ..IssuePatch::default()
+        };
+
+        provider.update("jira:PROJ-456", patch).await.unwrap();
+
+        server.verify().await;
     }
 
     #[tokio::test]
