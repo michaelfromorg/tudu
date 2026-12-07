@@ -115,13 +115,24 @@ Attributes are comma-separated inside the parentheses.
 | --- | --- | --- |
 | `bidir` / `one_way` | flag | `TODO(TASK-1, bidir):` |
 | `labels` | comma list | `labels=perf,cleanup` |
-| `assignee` | text | `assignee=@alice` |
+| `assignee` | user; see below | `assignee=@alice` |
 | `due` | date (YYYY-MM-DD) | `due=2025-09-01` |
 | `close_on_delete` | flag or `true`/`false`; beats the run-wide policy | `close_on_delete=true` |
 | `status` | text (quoted ok) | `status="In Progress"` |
 | `section` | text (quoted ok); added to the issue description | `section="parser"` |
 | `db` | Notion database alias | `db=tasks` |
 | `prop.<Name>` | Notion property or Jira field override | `prop.priority=high` |
+
+`assignee` names a user the way the tracker shows them, and tudu looks up the ID
+the tracker needs; a native ID also works:
+
+| Tracker | `assignee` matches |
+| --- | --- |
+| GitHub | login |
+| GitLab | username |
+| Jira | display name or email, among users assignable in the project |
+| Linear | display name, full name or email, among the team's members |
+| Notion (`people` property) | name or email |
 
 `scan` reports a `due` that is not a real date, or a `close_on_delete` other
 than `true`/`false`, as a malformed TODO.

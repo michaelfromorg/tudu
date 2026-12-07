@@ -164,6 +164,79 @@ pub struct NotionProvider {
     prefix_index: BTreeMap<String, String>,
     /// How rate limits and transient server errors are retried.
     retry: RetryPolicy,
+    /// The workspace's people, listed once when an assignee needs a lookup.
+    people: tokio::sync::OnceCell<Vec<NotionPerson>>,
+}
+
+/// A person in the workspace, from `GET /v1/users`.
+#[derive(Debug, Clone, Deserialize)]
+struct NotionPerson {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// One page of `GET /v1/users`.
+#[derive(Debug, Deserialize)]
+struct UserList {
+    results: Vec<NotionUser>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NotionUser {
+    id: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    person: Option<NotionUserPerson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NotionUserPerson {
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// Whether `value` is a Notion ID: 32 hex digits, dashed or not.
+fn is_notion_id(value: &str) -> bool {
+    let digits: String = value.chars().filter(|c| *c != '-').collect();
+    digits.len() == 32 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The ID of the person whose name or email is `who` (any case), or `who`
+/// itself when it is already an ID.
+fn person_id(who: &str, people: &[NotionPerson]) -> Result<String, ProviderError> {
+    if is_notion_id(who) {
+        return Ok(who.to_string());
+    }
+    let wanted = who.to_lowercase();
+    let matches = |field: &Option<String>| {
+        field
+            .as_deref()
+            .is_some_and(|value| value.to_lowercase() == wanted)
+    };
+    people
+        .iter()
+        .find(|person| matches(&person.name) || matches(&person.email))
+        .map(|person| person.id.clone())
+        .ok_or_else(|| {
+            let names: Vec<&str> = people
+                .iter()
+                .filter_map(|person| person.name.as_deref())
+                .collect();
+            ProviderError::UnknownName(format!(
+                "no notion person '{who}'; known: {}",
+                names.join(", ")
+            ))
+        })
 }
 
 impl NotionProvider {
@@ -222,6 +295,7 @@ impl NotionProvider {
             default_database,
             prefix_index,
             retry: RetryPolicy::default(),
+            people: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -231,6 +305,70 @@ impl NotionProvider {
     /// owns every database so shorthand references route correctly.
     pub fn from_config(config: &NotionConfig) -> Result<Self, ProviderError> {
         Self::new(config)
+    }
+
+    /// Every person in the workspace (bots excluded), fetched once.
+    async fn people(&self) -> Result<&[NotionPerson], ProviderError> {
+        let people = self
+            .people
+            .get_or_try_init(|| async {
+                let mut people = Vec::new();
+                let mut cursor: Option<String> = None;
+                loop {
+                    let mut request = self
+                        .client
+                        .get(format!("{}/users", self.base_url))
+                        .header("Notion-Version", NOTION_VERSION)
+                        .query(&[("page_size", "100")]);
+                    if let Some(cursor) = &cursor {
+                        request = request.query(&[("start_cursor", cursor)]);
+                    }
+                    let response = self.send_with_retry(request).await?;
+                    if response.status() != reqwest::StatusCode::OK {
+                        return Err(page_error(response, "users").await);
+                    }
+                    let list: UserList = response.json().await.map_err(ProviderError::from)?;
+                    people.extend(
+                        list.results
+                            .into_iter()
+                            .filter(|user| user.kind == "person")
+                            .map(|user| NotionPerson {
+                                id: user.id,
+                                name: user.name,
+                                email: user.person.and_then(|person| person.email),
+                            }),
+                    );
+                    match (list.has_more, list.next_cursor) {
+                        (true, Some(next)) => cursor = Some(next),
+                        _ => break,
+                    }
+                }
+                Ok(people)
+            })
+            .await?;
+        Ok(people)
+    }
+
+    /// Replaces a `people` assignee's name or email with the person's ID,
+    /// which is what a people property takes. A rich_text assignee, an
+    /// empty one (clearing it) or an ID stays as written.
+    async fn resolve_assignee(
+        &self,
+        database: &NotionDatabaseConfig,
+        assignee: &mut Option<String>,
+    ) -> Result<(), ProviderError> {
+        let Some(who) = assignee.as_deref() else {
+            return Ok(());
+        };
+        if database.assignee_property.is_none()
+            || !database.assignee_is_people()
+            || who.is_empty()
+            || is_notion_id(who)
+        {
+            return Ok(());
+        }
+        *assignee = Some(person_id(who, self.people().await?)?);
+        Ok(())
     }
 
     /// Sends `request` through the shared retry policy.
@@ -1087,8 +1225,9 @@ impl IssueProvider for NotionProvider {
         }
     }
 
-    async fn create(&self, new: NewIssue) -> Result<Issue, ProviderError> {
+    async fn create(&self, mut new: NewIssue) -> Result<Issue, ProviderError> {
         let database = self.database_for_create(&new)?;
+        self.resolve_assignee(database, &mut new.assignee).await?;
         let page = self.create_page(database, &new).await?;
         // The created page's unique_id is assigned by Notion; read it back so
         // to_ref can format the shorthand identifier.
@@ -1096,11 +1235,14 @@ impl IssueProvider for NotionProvider {
         Ok(self.issue_from_page(Some(database), unique_id, None, page))
     }
 
-    async fn update(&self, id: &str, patch: IssuePatch) -> Result<Issue, ProviderError> {
+    async fn update(&self, id: &str, mut patch: IssuePatch) -> Result<Issue, ProviderError> {
         let route = self.resolve(id).ok_or_else(|| {
             ProviderError::NotFound(format!("reference '{id}' is not a notion reference"))
         })?;
         let (database, _unique_id, page_id) = self.page_id_for_route(&route).await?;
+        if let Some(database) = database {
+            self.resolve_assignee(database, &mut patch.assignee).await?;
+        }
         let properties = match database {
             Some(database) => Self::properties_for_update(database, &patch),
             None => {
@@ -1193,7 +1335,7 @@ mod tests {
     use wiremock::Mock;
     use wiremock::MockServer;
     use wiremock::ResponseTemplate;
-    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 
     fn tasks_database() -> NotionDatabaseConfig {
         NotionDatabaseConfig {
@@ -1524,6 +1666,94 @@ mod tests {
         assert!(matches!(error, ProviderError::NotFound(_)));
     }
 
+    fn person(id: &str, name: &str, email: Option<&str>) -> NotionPerson {
+        NotionPerson {
+            id: id.to_string(),
+            name: Some(name.to_string()),
+            email: email.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn person_id_matches_a_name_in_any_case() {
+        let people = [person("p-alice", "Alice Liddell", None)];
+
+        assert_eq!(person_id("alice liddell", &people).unwrap(), "p-alice");
+    }
+
+    #[test]
+    fn person_id_matches_an_email() {
+        let people = [person("p-alice", "Alice", Some("alice@example.com"))];
+
+        assert_eq!(person_id("Alice@Example.com", &people).unwrap(), "p-alice");
+    }
+
+    #[test]
+    fn person_id_passes_an_id_through() {
+        let id = "42fd872b594c81009a6c00020252b2bc";
+
+        assert_eq!(person_id(id, &[]).unwrap(), id);
+    }
+
+    #[test]
+    fn person_id_lists_known_people_for_an_unknown_one() {
+        let people = [
+            person("p-alice", "Alice", None),
+            person("p-bob", "Bob", None),
+        ];
+
+        let error = person_id("carol", &people).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "no notion person 'carol'; known: Alice, Bob"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_looks_up_a_people_assignee_across_user_pages() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/users"))
+            .and(query_param("start_cursor", "page-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    { "id": "p-alice", "type": "person", "name": "Alice", "person": { "email": "alice@example.com" } }
+                ],
+                "has_more": false,
+                "next_cursor": null
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [ { "id": "b-1", "type": "bot", "name": "Alice" } ],
+                "has_more": true,
+                "next_cursor": "page-2"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/pages"))
+            .and(body_partial_json(serde_json::json!({
+                "properties": { "Assignee": { "people": [{ "id": "p-alice" }] } }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page_json(18, "TASK", "Todo")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server);
+        let new = NewIssue {
+            assignee: Some("alice@example.com".to_string()),
+            ..NewIssue::from_title("New issue")
+        };
+
+        provider.create(new).await.unwrap();
+
+        server.verify().await;
+    }
+
     #[tokio::test]
     async fn create_maps_properties_and_parent() {
         let server = MockServer::start().await;
@@ -1532,7 +1762,7 @@ mod tests {
             "properties": {
                 "Name": { "title": [{ "text": { "content": "New issue" } }] },
                 "Labels": { "multi_select": [{ "name": "bug" }, { "name": "urgent" }] },
-                "Assignee": { "people": [{ "id": "user-1" }] },
+                "Assignee": { "people": [{ "id": "42fd872b-594c-8100-9a6c-00020252b2bc" }] },
                 "Due": { "date": { "start": "2025-12-31" } },
                 "Status": { "status": { "name": "Todo" } },
                 "Priority": { "rich_text": [{ "text": { "content": "high" } }] }
@@ -1553,7 +1783,7 @@ mod tests {
             title: "New issue".to_string(),
             description: None,
             labels: vec!["bug".to_string(), "urgent".to_string()],
-            assignee: Some("user-1".to_string()),
+            assignee: Some("42fd872b-594c-8100-9a6c-00020252b2bc".to_string()),
             due: Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()),
             properties,
             source: None,
