@@ -314,8 +314,13 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
 }
 
 /// Loads configuration and fills provider tokens from the token cache.
+///
+/// Relative `sync.patch_dir` and `sync.state_file` are resolved against
+/// `basepath` here, so both land in the project however tudu was invoked.
 fn load_config(explicit: Option<&Path>, basepath: &Path) -> anyhow::Result<Config> {
     let mut config = Config::load(explicit, basepath).context("failed to load configuration")?;
+    config.sync.patch_dir = basepath.join(&config.sync.patch_dir);
+    config.sync.state_file = basepath.join(&config.sync.state_file);
     if config.auth.auth_type == crate::config::AuthType::ApiToken && !config.providers.is_empty() {
         let cache = load_token_cache(&config)?;
         config.fill_tokens_from_cache(&cache);
@@ -413,7 +418,7 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
     // provider metadata (ETag/Last-Modified) (VAL-CROSS-043). A corrupt or
     // version-mismatched state is discarded with a warning rather than
     // aborting the scan (VAL-CROSS-040, VAL-CROSS-042, VAL-CROSS-044).
-    let state_path = resolve_state_path(&config, &basepath);
+    let state_path = config.sync.state_file.clone();
     let state = match crate::state::StateFile::load(&state_path) {
         Ok(Some(state)) => state,
         Ok(None) => crate::state::StateFile::new(),
@@ -534,7 +539,7 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
 
     let registry = build_validation_registry(&config)?;
 
-    let state_path = resolve_state_path(&config, &basepath);
+    let state_path = config.sync.state_file.clone();
     let state = crate::state::StateFile::load(&state_path)
         .context("failed to load state")?
         .unwrap_or_default();
@@ -700,7 +705,7 @@ async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
         ));
     }
 
-    let state_path = resolve_state_path(&config, &basepath);
+    let state_path = config.sync.state_file.clone();
     let state = crate::state::StateFile::load(&state_path)
         .context("failed to load state")?
         .unwrap_or_default();
@@ -810,7 +815,7 @@ async fn run_status_command(args: &StatusArgs) -> anyhow::Result<()> {
 
     let registry = build_validation_registry(&config)?;
 
-    let state_path = resolve_state_path(&config, &basepath);
+    let state_path = config.sync.state_file.clone();
     let state = crate::state::StateFile::load(&state_path)
         .context("failed to load state")?
         .unwrap_or_default();
@@ -910,15 +915,6 @@ fn read_file_contents(
         }
     }
     map
-}
-
-/// Resolves the state file path relative to the basepath.
-fn resolve_state_path(config: &Config, basepath: &Path) -> PathBuf {
-    let state_file = &config.sync.state_file;
-    if state_file.is_absolute() {
-        return state_file.clone();
-    }
-    basepath.join(state_file)
 }
 
 /// The path to scan for `tudu sync`, defaulting to the current directory.

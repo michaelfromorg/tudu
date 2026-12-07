@@ -233,7 +233,7 @@ Tokens are resolved in this order for each provider:
 | Notion | `NOTION_TOKEN` |
 | GitHub | `GITHUB_TOKEN` |
 | GitLab | `GITLAB_TOKEN` |
-| Jira | `JIRA_TOKEN` or `JIRA_API_TOKEN` (+ `JIRA_EMAIL`, `JIRA_SERVER`) |
+| Jira | `JIRA_TOKEN` or `JIRA_API_TOKEN` (+ `JIRA_EMAIL` when `email:` is unset) |
 | Linear | `LINEAR_API_KEY` |
 
 Store a token in the cache once instead of exporting it in every shell:

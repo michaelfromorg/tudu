@@ -2487,3 +2487,30 @@ async fn closed_issue_is_not_hidden_by_a_cached_etag() {
 
     assert!(!second_ok, "second scan still reports it: {stdout}");
 }
+
+/// Patches are written under `--basepath`, next to the state file, even when
+/// tudu runs from another directory.
+#[tokio::test]
+async fn patches_land_under_the_basepath() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(50, "TASK", "Done", "done work")).await;
+    let tree = TempTree::new("patch-basepath");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "// TODO(TASK-50): done work\n");
+    let elsewhere = TempTree::new("patch-basepath-cwd");
+
+    let (stdout, stderr, _ok) = run(
+        &tree,
+        &["sync", "--basepath", tree.path().to_str().unwrap()],
+        Some(&elsewhere),
+    );
+
+    let patches: Vec<_> = fs::read_dir(tree.join(".tudu/patches"))
+        .map(|entries| entries.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+    assert_eq!(patches.len(), 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        !elsewhere.join(".tudu").exists(),
+        "nothing written in the cwd"
+    );
+}

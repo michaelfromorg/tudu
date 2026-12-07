@@ -112,16 +112,22 @@ pub struct JiraProvider {
 impl JiraProvider {
     /// Builds a Jira provider from a [`JiraConfig`].
     ///
-    /// Returns [`ProviderError::Unauthorized`] before any network access when
-    /// no token or email can be resolved.
+    /// Returns [`ProviderError::MissingCredential`] before any network access
+    /// when no token or account email can be resolved. The email comes from
+    /// `email:` in config, else `JIRA_EMAIL`.
     pub fn new(config: &JiraConfig) -> Result<Self, ProviderError> {
         let token = resolve_token(config.token.as_deref(), ProviderKind::Jira)
-            .ok_or(ProviderError::Unauthorized)?;
+            .ok_or_else(|| ProviderError::missing_token(ProviderKind::Jira))?;
         let email = config
             .email
-            .as_deref()
+            .clone()
             .filter(|e| !e.is_empty())
-            .ok_or(ProviderError::Unauthorized)?;
+            .or_else(|| std::env::var("JIRA_EMAIL").ok().filter(|e| !e.is_empty()))
+            .ok_or_else(|| ProviderError::MissingCredential {
+                provider: "jira",
+                what: "account email",
+                hint: "set `email:` on the provider in .tudu.yaml or `JIRA_EMAIL`".to_string(),
+            })?;
 
         let credentials = format!("{email}:{token}");
         let encoded = base64_standard(credentials.as_bytes());
@@ -680,7 +686,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_token_is_unauthorized_before_network_access() {
+    async fn missing_token_fails_before_network_access() {
         let server = MockServer::start().await;
         let config = JiraConfig {
             server: "https://jira.example.test".to_string(),
@@ -710,14 +716,14 @@ mod tests {
             }
         }
         match result {
-            Err(ProviderError::Unauthorized) => {}
-            Ok(_) => panic!("expected Unauthorized when no token is available"),
+            Err(ProviderError::MissingCredential { .. }) => {}
+            Ok(_) => panic!("expected MissingCredential when no token is available"),
             Err(other) => panic!("unexpected error: {other}"),
         }
     }
 
     #[tokio::test]
-    async fn missing_email_is_unauthorized_before_network_access() {
+    async fn missing_email_fails_before_network_access() {
         let server = MockServer::start().await;
         let config = JiraConfig {
             server: "https://jira.example.test".to_string(),
@@ -726,10 +732,19 @@ mod tests {
             token: Some("jira-secret".to_string()),
             base_url: Some(format!("{}/rest/api/3", server.uri())),
         };
+        let saved_email = std::env::var("JIRA_EMAIL").ok();
+        unsafe {
+            std::env::remove_var("JIRA_EMAIL");
+        }
         let result = JiraProvider::new(&config);
+        unsafe {
+            if let Some(email) = saved_email {
+                std::env::set_var("JIRA_EMAIL", email);
+            }
+        }
         match result {
-            Err(ProviderError::Unauthorized) => {}
-            Ok(_) => panic!("expected Unauthorized when no email is configured"),
+            Err(ProviderError::MissingCredential { what, .. }) => assert_eq!(what, "account email"),
+            Ok(_) => panic!("expected MissingCredential when no email is configured"),
             Err(other) => panic!("unexpected error: {other}"),
         }
     }

@@ -80,7 +80,7 @@ impl GithubProvider {
     /// no token can be resolved.
     pub fn new(config: &GithubConfig) -> Result<Self, ProviderError> {
         let token = resolve_token(config.token.as_deref(), ProviderKind::Github)
-            .ok_or(ProviderError::Unauthorized)?;
+            .ok_or_else(|| ProviderError::missing_token(ProviderKind::Github))?;
 
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
@@ -523,7 +523,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_token_is_unauthorized_before_network_access() {
+    async fn missing_token_fails_before_network_access() {
         let server = MockServer::start().await;
         let config = GithubConfig {
             owner: "acme".to_string(),
@@ -548,8 +548,8 @@ mod tests {
             }
         }
         match result {
-            Err(ProviderError::Unauthorized) => {}
-            Ok(_) => panic!("expected Unauthorized when no token is available"),
+            Err(ProviderError::MissingCredential { .. }) => {}
+            Ok(_) => panic!("expected MissingCredential when no token is available"),
             Err(other) => panic!("unexpected error: {other}"),
         }
     }

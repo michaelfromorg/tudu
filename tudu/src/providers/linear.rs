@@ -283,7 +283,7 @@ impl LinearProvider {
     /// no API key can be resolved.
     pub fn new(config: &LinearConfig) -> Result<Self, ProviderError> {
         let key = resolve_token(config.token.as_deref(), ProviderKind::Linear)
-            .ok_or(ProviderError::Unauthorized)?;
+            .ok_or_else(|| ProviderError::missing_token(ProviderKind::Linear))?;
 
         let mut headers = reqwest::header::HeaderMap::new();
         // Linear uses a bare API key (no `Bearer` prefix).
@@ -957,7 +957,7 @@ mod tests {
             }
         }
         match result {
-            Err(ProviderError::Unauthorized) => {}
+            Err(ProviderError::MissingCredential { .. }) => {}
             Ok(_) => panic!("expected Unauthorized when no API key is available"),
             Err(other) => panic!("unexpected error: {other}"),
         }
