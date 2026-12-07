@@ -1168,6 +1168,10 @@ impl IssueProvider for NotionProvider {
     /// answer `304 Not Modified` when the issue is unchanged
     /// (VAL-CROSS-043). A `304` yields [`FetchOutcome::NotModified`]; a `200`
     /// yields the fresh issue plus any new caching headers.
+    ///
+    /// Checked against the live API (December 2026): Notion sends an `ETag`
+    /// but ignores `If-None-Match`, so every fetch comes back `200` in full.
+    /// The headers cost nothing and pay off if Notion starts honoring them.
     async fn fetch_conditional(
         &self,
         id: &str,
