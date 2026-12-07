@@ -80,6 +80,21 @@ struct Assignee {
     display_name: String,
 }
 
+/// One issue type's statuses, from `GET /project/{key}/statuses`.
+#[derive(Debug, Deserialize)]
+struct IssueTypeStatuses {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    statuses: Vec<NamedStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NamedStatus {
+    #[serde(default)]
+    name: String,
+}
+
 /// A transitions list response.
 #[derive(Debug, Deserialize)]
 struct TransitionsResponse {
@@ -98,6 +113,9 @@ struct Transition {
 /// The `to` status of a transition.
 #[derive(Debug, Default, Deserialize)]
 struct TransitionTarget {
+    /// The status the issue lands in, e.g. `In Progress`.
+    #[serde(default)]
+    name: String,
     #[serde(default, rename = "statusCategory")]
     status_category: StatusCategory,
 }
@@ -273,6 +291,90 @@ impl JiraProvider {
         pick_user(assignee, &users, &self.project)
     }
 
+    /// Fails unless `status` (any case) is a status issues of `issue_type`
+    /// can have in the project. Checked before creating, so a typo cannot
+    /// leave behind an issue whose TODO was never rewritten.
+    async fn check_status_exists(
+        &self,
+        issue_type: &str,
+        status: &str,
+    ) -> Result<(), ProviderError> {
+        let url = format!("{}/project/{}/statuses", self.base_url, self.project);
+        let response = self
+            .send(self.client.get(&url), reqwest::StatusCode::OK)
+            .await?;
+        let types: Vec<IssueTypeStatuses> = response.json().await.map_err(ProviderError::from)?;
+        let statuses: Vec<&str> = types
+            .iter()
+            .filter(|kind| kind.name.eq_ignore_ascii_case(issue_type))
+            .flat_map(|kind| kind.statuses.iter().map(|status| status.name.as_str()))
+            .collect();
+        if statuses
+            .iter()
+            .any(|name| name.to_lowercase() == status.to_lowercase())
+        {
+            return Ok(());
+        }
+        Err(ProviderError::UnknownName(format!(
+            "no jira status '{status}' for {issue_type} issues in project {}; known: {}",
+            self.project,
+            statuses.join(", ")
+        )))
+    }
+
+    /// The transitions available from the issue's current status.
+    async fn transitions(&self, key: &str) -> Result<Vec<Transition>, ProviderError> {
+        let url = format!("{}/issue/{key}/transitions", self.base_url);
+        let response = self
+            .send(self.client.get(&url), reqwest::StatusCode::OK)
+            .await?;
+        let list: TransitionsResponse = response.json().await.map_err(ProviderError::from)?;
+        Ok(list.transitions)
+    }
+
+    async fn apply_transition(&self, key: &str, transition_id: &str) -> Result<(), ProviderError> {
+        let url = format!("{}/issue/{key}/transitions", self.base_url);
+        let body = serde_json::json!({ "transition": { "id": transition_id } });
+        self.send(
+            self.client.post(&url).json(&body),
+            reqwest::StatusCode::NO_CONTENT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Moves the issue to the status called `status` (any case). Jira has no
+    /// "set status" field: the change must follow a workflow transition, so
+    /// this takes the available transition that lands in that status. An
+    /// issue already in it is left alone.
+    async fn move_to_status(&self, key: &str, status: &str) -> Result<(), ProviderError> {
+        let transitions = self.transitions(key).await?;
+        let wanted = status.to_lowercase();
+        if let Some(transition) = transitions
+            .iter()
+            .find(|transition| transition.to.name.to_lowercase() == wanted)
+        {
+            return self.apply_transition(key, &transition.id).await;
+        }
+        let current = self.fetch_by_key(key).await?;
+        let current_status = current
+            .raw
+            .pointer("/fields/status/name")
+            .and_then(|name| name.as_str())
+            .unwrap_or_default();
+        if current_status.to_lowercase() == wanted {
+            return Ok(());
+        }
+        let reachable: Vec<&str> = transitions
+            .iter()
+            .map(|transition| transition.to.name.as_str())
+            .collect();
+        Err(ProviderError::UnknownName(format!(
+            "jira issue {key} cannot move from '{current_status}' to '{status}'; reachable: {}",
+            reachable.join(", ")
+        )))
+    }
+
     /// Sends a request and maps the response status to a [`ProviderError`]
     /// when it is not `expected`. A 204 response is allowed when `expected`
     /// is `NO_CONTENT`.
@@ -403,6 +505,9 @@ impl IssueProvider for JiraProvider {
             .or_else(|| new.properties.get("issuetype"))
             .cloned()
             .unwrap_or_else(|| DEFAULT_ISSUE_TYPE.to_string());
+        if let Some(status) = new.properties.get("status") {
+            self.check_status_exists(&issue_type, status).await?;
+        }
         fields.insert(
             "issuetype".to_string(),
             serde_json::json!({ "name": issue_type }),
@@ -438,6 +543,11 @@ impl IssueProvider for JiraProvider {
         let request = self.client.post(&url).json(&body);
         let response = self.send(request, reqwest::StatusCode::CREATED).await?;
         let created: CreatedIssue = response.json().await.map_err(ProviderError::from)?;
+        // Every issue starts in the workflow's first status; `status=` asks
+        // for another.
+        if let Some(status) = new.properties.get("status") {
+            self.move_to_status(&created.key, status).await?;
+        }
         // Fetch the full issue so the returned Issue has all fields.
         self.fetch_by_key(&created.key).await
     }
@@ -488,6 +598,10 @@ impl IssueProvider for JiraProvider {
             self.send(request, reqwest::StatusCode::NO_CONTENT).await?;
         }
 
+        if let Some(status) = patch.status {
+            self.move_to_status(&key, &status).await?;
+        }
+
         // Fetch the updated issue so the returned Issue reflects all changes.
         self.fetch_by_key(&key).await
     }
@@ -497,30 +611,15 @@ impl IssueProvider for JiraProvider {
             ProviderError::NotFound(format!("reference '{id}' is not a jira issue key"))
         })?;
 
-        // Step 1: list available transitions.
-        let url = format!("{}/issue/{key}/transitions", self.base_url);
-        let request = self.client.get(&url);
-        let response = self.send(request, reqwest::StatusCode::OK).await?;
-        let transitions: TransitionsResponse =
-            response.json().await.map_err(ProviderError::from)?;
-
-        // Step 2: select a transition whose target statusCategory is "done".
-        let done = transitions
-            .transitions
+        let done = self
+            .transitions(&key)
+            .await?
             .into_iter()
-            .find(|transition| transition.to.status_category.key == "done");
-        let transition = done.ok_or_else(|| {
-            ProviderError::Unsupported(format!("no 'done' transition available for {key}"))
-        })?;
-
-        // Step 3: perform the transition.
-        let url = format!("{}/issue/{key}/transitions", self.base_url);
-        let body = serde_json::json!({ "transition": { "id": transition.id } });
-        let request = self.client.post(&url).json(&body);
-        // Transition endpoint returns 204 No Content.
-        self.send(request, reqwest::StatusCode::NO_CONTENT).await?;
-
-        // Step 4: fetch the final issue to confirm it is Done.
+            .find(|transition| transition.to.status_category.key == "done")
+            .ok_or_else(|| {
+                ProviderError::Unsupported(format!("no 'done' transition available for {key}"))
+            })?;
+        self.apply_transition(&key, &done.id).await?;
         self.fetch_by_key(&key).await
     }
 
@@ -1211,6 +1310,155 @@ mod tests {
             ..IssuePatch::default()
         };
         provider.update("PROJ-456", patch).await.unwrap();
+    }
+
+    /// Answers PROJ-456's transitions: to In Progress (21) and Done (31).
+    async fn mount_transitions(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456/transitions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "transitions": [
+                    { "id": "21", "name": "Start work", "to": { "name": "In Progress", "statusCategory": { "key": "indeterminate" } } },
+                    { "id": "31", "name": "Finish", "to": { "name": "Done", "statusCategory": { "key": "done" } } }
+                ]
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-456", "new")))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn update_follows_the_transition_into_the_named_status() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-456/transitions"))
+            .and(body_partial_json(
+                serde_json::json!({ "transition": { "id": "21" } }),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server);
+        let patch = IssuePatch {
+            status: Some("in progress".to_string()),
+            ..IssuePatch::default()
+        };
+
+        provider.update("PROJ-456", patch).await.unwrap();
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn update_leaves_an_issue_already_in_the_status() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-456/transitions"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server);
+        let patch = IssuePatch {
+            status: Some("To Do".to_string()),
+            ..IssuePatch::default()
+        };
+
+        provider.update("PROJ-456", patch).await.unwrap();
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn update_lists_reachable_statuses_for_an_unreachable_one() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        let provider = provider_at(&server);
+        let patch = IssuePatch {
+            status: Some("Blocked".to_string()),
+            ..IssuePatch::default()
+        };
+
+        let error = provider.update("PROJ-456", patch).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "jira issue PROJ-456 cannot move from 'To Do' to 'Blocked'; reachable: In Progress, Done"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_moves_the_new_issue_to_its_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "10001", "key": "PROJ-456", "self": "x"
+            })))
+            .mount(&server)
+            .await;
+        mount_transitions(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-456/transitions"))
+            .and(body_partial_json(
+                serde_json::json!({ "transition": { "id": "21" } }),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_project_statuses(&server).await;
+        let provider = provider_at(&server);
+        let new = NewIssue {
+            properties: [("status".to_string(), "In Progress".to_string())].into(),
+            ..NewIssue::from_title("Title")
+        };
+
+        provider.create(new).await.unwrap();
+
+        server.verify().await;
+    }
+
+    async fn mount_project_statuses(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/PROJ/statuses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "name": "Task", "statuses": [ { "name": "To Do" }, { "name": "In Progress" }, { "name": "Done" } ] },
+                { "name": "Bug", "statuses": [ { "name": "Triage" } ] }
+            ])))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn create_rejects_an_unknown_status_before_creating() {
+        let server = MockServer::start().await;
+        mount_project_statuses(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server);
+        let new = NewIssue {
+            properties: [("status".to_string(), "Triage".to_string())].into(),
+            ..NewIssue::from_title("Title")
+        };
+
+        let error = provider.create(new).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "no jira status 'Triage' for Task issues in project PROJ; known: To Do, In Progress, Done"
+        );
     }
 
     #[tokio::test]
