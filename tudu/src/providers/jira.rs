@@ -546,7 +546,7 @@ mod tests {
         serde_json::json!({
             "id": "10001",
             "key": key,
-            "self": format!("https://jira.example.test/rest/api/3/issue/10001"),
+            "self": "https://jira.example.test/rest/api/3/issue/10001",
             "fields": {
                 "summary": "Issue title",
                 "status": {

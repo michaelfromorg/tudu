@@ -50,7 +50,8 @@ cd tudu/tudu
 cargo install --path .
 ```
 
-`tudu` is a single static binary. Put it on your `PATH` and you're done.
+`tudu` is a single self-contained binary (TLS via rustls, so no system OpenSSL
+is needed). Put it on your `PATH` and you're done.
 
 Run from the checkout without installing:
 
