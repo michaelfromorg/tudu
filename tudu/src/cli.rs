@@ -1094,7 +1094,7 @@ fn build_validation_registry(
             }
         }
     }
-    Ok(registry)
+    Ok(registry.with_hash_shorthand_kind(config.hash_shorthand_kind()))
 }
 
 #[cfg(test)]

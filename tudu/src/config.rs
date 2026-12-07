@@ -599,9 +599,12 @@ impl NotionConfig {
 /// GitHub provider settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubConfig {
-    /// Repository owner (user or organization).
+    /// Repository owner (user or organization). Defaults to the owner in
+    /// `origin` when omitted.
+    #[serde(default)]
     pub owner: String,
-    /// Repository name.
+    /// Repository name. Defaults to the repository in `origin` when omitted.
+    #[serde(default)]
     pub repo: String,
     /// Token from config; prefer `GITHUB_TOKEN` in the environment.
     #[serde(default)]
@@ -621,7 +624,9 @@ impl GithubConfig {
 /// GitLab provider settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitlabConfig {
-    /// Numeric project ID or URL-encodable `group/project` path.
+    /// Numeric project ID or URL-encodable `group/project` path. Defaults to
+    /// the project path in `origin` when omitted.
+    #[serde(default)]
     pub project: String,
     /// Token from config; prefer `GITLAB_TOKEN` in the environment.
     #[serde(default)]
@@ -833,7 +838,8 @@ fn validate_optional_url(provider: &str, field: &str, value: Option<&str>) -> Re
 /// A parsed `.tudu.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Config {
-    /// Repository origin, e.g. `github.com/org/repo`.
+    /// Repository origin, e.g. `github.com/org/repo`. When `.tudu.yaml`
+    /// omits it, [`Config::load`] derives it from the `origin` git remote.
     pub origin: Option<String>,
     /// Tracker used for shorthand references such as `TASK-123`.
     pub issue_tracker: Option<IssueTracker>,
@@ -874,8 +880,10 @@ impl Config {
     /// Loads configuration, preferring an explicitly requested file.
     ///
     /// An explicit path must exist. Without one, `<basepath>/.tudu.yaml` is used
-    /// when present and defaults are returned otherwise.
+    /// when present and defaults are returned otherwise. Either way, a missing
+    /// `origin` is derived from the `origin` git remote of `basepath`.
     pub fn load(explicit: Option<&Path>, basepath: &Path) -> Result<Self> {
+        let detect_origin = || crate::origin::detect(basepath);
         match explicit {
             Some(path) => {
                 if !path.is_file() {
@@ -883,18 +891,21 @@ impl Config {
                         path: path.to_path_buf(),
                     });
                 }
-                Self::from_file(path)
+                Self::read(path, detect_origin)
             }
             None => {
                 let candidate = basepath.join(DEFAULT_CONFIG_FILE);
                 if candidate.is_file() {
-                    Self::from_file(&candidate)
+                    Self::read(&candidate, detect_origin)
                 } else {
                     tracing::debug!(
                         path = %candidate.display(),
                         "no configuration file found; using defaults"
                     );
-                    Ok(Self::default())
+                    Ok(Self {
+                        origin: detect_origin(),
+                        ..Self::default()
+                    })
                 }
             }
         }
@@ -902,12 +913,26 @@ impl Config {
 
     /// Reads and parses a configuration file.
     pub fn from_file(path: &Path) -> Result<Self> {
-        let contents = fs::read_to_string(path).map_err(|err| TuduError::read_file(path, err))?;
-        Self::from_yaml(&contents, path)
+        Self::read(path, || None)
     }
 
     /// Parses configuration from YAML, attributing errors to `path`.
     pub fn from_yaml(yaml: &str, path: &Path) -> Result<Self> {
+        Self::parse(yaml, path, || None)
+    }
+
+    fn read(path: &Path, fallback_origin: impl FnOnce() -> Option<String>) -> Result<Self> {
+        let contents = fs::read_to_string(path).map_err(|err| TuduError::read_file(path, err))?;
+        Self::parse(&contents, path, fallback_origin)
+    }
+
+    /// Parses YAML, fills a missing `origin` from `fallback_origin`, derives
+    /// provider defaults from the origin, and validates the result.
+    fn parse(
+        yaml: &str,
+        path: &Path,
+        fallback_origin: impl FnOnce() -> Option<String>,
+    ) -> Result<Self> {
         let raw: RawConfig = if yaml_is_blank(yaml) {
             RawConfig::default()
         } else {
@@ -917,9 +942,61 @@ impl Config {
             })?
         };
 
-        let config = Self::from_raw(raw);
+        let mut config = Self::from_raw(raw);
+        if config.origin.is_none() {
+            config.origin = fallback_origin();
+        }
+        config.apply_origin_defaults();
         config.validate()?;
         Ok(config)
+    }
+
+    /// Fills GitHub `owner`/`repo` and GitLab `project` from `origin` when the
+    /// provider entry leaves them empty.
+    fn apply_origin_defaults(&mut self) {
+        let Some((_, path)) = self.origin.as_deref().and_then(crate::origin::split) else {
+            return;
+        };
+        let path = path.to_string();
+        for provider in self.providers.values_mut() {
+            match provider {
+                ProviderConfig::Github(github)
+                    if github.owner.is_empty() && github.repo.is_empty() =>
+                {
+                    if let Some((owner, repo)) = path.split_once('/')
+                        && !repo.contains('/')
+                    {
+                        github.owner = owner.to_string();
+                        github.repo = repo.to_string();
+                    }
+                }
+                ProviderConfig::Gitlab(gitlab) if gitlab.project.is_empty() => {
+                    gitlab.project = path.clone();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The tracker kind that owns `#1234` shorthand references.
+    ///
+    /// `issue_tracker` wins when it names GitHub or GitLab; otherwise the
+    /// origin host decides (`github.*` or `gitlab.*`).
+    pub fn hash_shorthand_kind(&self) -> Option<ProviderKind> {
+        match self.issue_tracker {
+            Some(IssueTracker::Github) => return Some(ProviderKind::Github),
+            Some(IssueTracker::Gitlab) => return Some(ProviderKind::Gitlab),
+            _ => {}
+        }
+        let (host, _) = self.origin.as_deref().and_then(crate::origin::split)?;
+        let host = host.to_ascii_lowercase();
+        if host.contains("github") {
+            Some(ProviderKind::Github)
+        } else if host.contains("gitlab") {
+            Some(ProviderKind::Gitlab)
+        } else {
+            None
+        }
     }
 
     /// Parses configuration from a YAML string with no backing file.
@@ -1125,6 +1202,63 @@ mod tests {
             config.jira().unwrap().base_url(),
             "https://example.atlassian.net/rest/api/3"
         );
+    }
+
+    #[test]
+    fn github_owner_and_repo_default_from_origin() {
+        let config =
+            Config::from_yaml_str("origin: github.com/acme/widgets\ngithub: {}\n").unwrap();
+        let github = config.github().unwrap();
+        assert_eq!(
+            (github.owner.as_str(), github.repo.as_str()),
+            ("acme", "widgets")
+        );
+    }
+
+    #[test]
+    fn explicit_github_owner_and_repo_win_over_origin() {
+        let config = Config::from_yaml_str(
+            "origin: github.com/acme/widgets\ngithub:\n  owner: other\n  repo: thing\n",
+        )
+        .unwrap();
+        let github = config.github().unwrap();
+        assert_eq!(
+            (github.owner.as_str(), github.repo.as_str()),
+            ("other", "thing")
+        );
+    }
+
+    #[test]
+    fn gitlab_project_defaults_from_nested_origin_path() {
+        let config =
+            Config::from_yaml_str("origin: gitlab.com/group/sub/proj\ngitlab: {}\n").unwrap();
+        assert_eq!(config.gitlab().unwrap().project, "group/sub/proj");
+    }
+
+    #[test]
+    fn github_without_owner_or_origin_is_rejected() {
+        let err = Config::from_yaml_str("github: {}\n").unwrap_err();
+        assert!(err.to_string().contains("owner"), "{err}");
+    }
+
+    #[test]
+    fn issue_tracker_decides_hash_shorthand_kind() {
+        let config =
+            Config::from_yaml_str("origin: github.com/acme/widgets\nissue_tracker: gitlab\n")
+                .unwrap();
+        assert_eq!(config.hash_shorthand_kind(), Some(ProviderKind::Gitlab));
+    }
+
+    #[test]
+    fn origin_host_decides_hash_shorthand_kind_without_issue_tracker() {
+        let config = Config::from_yaml_str("origin: gitlab.example.com/group/proj\n").unwrap();
+        assert_eq!(config.hash_shorthand_kind(), Some(ProviderKind::Gitlab));
+    }
+
+    #[test]
+    fn unknown_origin_host_leaves_hash_shorthand_kind_unset() {
+        let config = Config::from_yaml_str("origin: git.example.com/acme/widgets\n").unwrap();
+        assert_eq!(config.hash_shorthand_kind(), None);
     }
 
     #[test]

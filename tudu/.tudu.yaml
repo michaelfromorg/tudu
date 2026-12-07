@@ -7,7 +7,7 @@
 # Every field below has a default; uncomment only what you need.
 
 # Repository origin, used to resolve project-local shorthand references such as
-# `#1234`. When omitted, tudu tries to derive it from the git remote.
+# `#1234`. When omitted, tudu derives it from the `origin` git remote.
 origin: github.com/org/repo
 
 # The tracker that unqualified shorthand references (e.g. `TASK-123`) resolve

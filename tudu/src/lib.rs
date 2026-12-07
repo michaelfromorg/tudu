@@ -16,6 +16,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod link;
+pub mod origin;
 pub mod output;
 pub mod parser;
 pub mod providers;

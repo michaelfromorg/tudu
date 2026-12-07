@@ -158,7 +158,7 @@ value, not a list.
 validating them. A commented example lives at [`tudu/.tudu.yaml`](tudu/.tudu.yaml).
 
 ```yaml
-origin: github.com/org/repo
+origin: github.com/org/repo # optional: derived from the `origin` git remote
 issue_tracker: notion       # notion | github | gitlab | jira | linear
 mode: validate              # validate | sync
 
@@ -200,6 +200,14 @@ output:
   format: standard             # standard | json
   verbose: false
 ```
+
+### Origin and `#1234` shorthand
+
+`origin` (`host/path`) is read from `.tudu.yaml`, or derived from the
+repository's `origin` git remote when omitted. It fills in GitHub `owner`/`repo`
+and GitLab `project` when those are left out, and decides where `#1234`
+shorthand goes: `issue_tracker: github|gitlab` wins, otherwise a `github.*` or
+`gitlab.*` origin host picks the provider.
 
 ### Tokens
 
@@ -270,8 +278,8 @@ providers:
 providers:
   github:
     type: github
-    owner: org
-    repo: repo
+    owner: org    # optional: defaults to the owner in `origin`
+    repo: repo    # optional: defaults to the repo in `origin`
 ```
 
 Reference forms: `gh:org/repo#1234`, `#1234` (via `origin`).
@@ -282,7 +290,7 @@ Reference forms: `gh:org/repo#1234`, `#1234` (via `origin`).
 providers:
   gitlab:
     type: gitlab
-    project: group/proj   # numeric ID or "group/project"
+    project: group/proj   # numeric ID or "group/project"; defaults to `origin`
 ```
 
 Reference forms: `gl:group/proj#77`, `#77` (via `origin`).
