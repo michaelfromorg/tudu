@@ -18,7 +18,10 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::{CloseReason, Issue, IssuePatch, IssueProvider, IssueState, NewIssue, ProviderError};
+use super::{
+    CloseReason, FetchOutcome, Issue, IssuePatch, IssueProvider, IssueState, NewIssue,
+    ProviderError,
+};
 use crate::config::{GithubConfig, ProviderKind, resolve_token};
 
 /// The `Accept` header pinned to the GitHub REST API surface.
@@ -276,6 +279,50 @@ impl IssueProvider for GithubProvider {
             ProviderError::NotFound(format!("reference '{id}' is not a github issue number"))
         })?;
         self.fetch_by_number(number).await
+    }
+
+    /// Sends `If-None-Match`/`If-Modified-Since` from the cached metadata.
+    /// GitHub answers `304 Not Modified` for an unchanged issue, and such
+    /// responses do not count against the API rate limit.
+    async fn fetch_conditional(
+        &self,
+        id: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<FetchOutcome, ProviderError> {
+        let number = self.resolve_number(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a github issue number"))
+        })?;
+        let url = format!("{}{}/issues/{number}", self.base_url, self.repo_path());
+        let mut request = self.client.get(&url);
+        if let Some(etag) = etag {
+            request = request.header("If-None-Match", etag);
+        }
+        if let Some(last_modified) = last_modified {
+            request = request.header("If-Modified-Since", last_modified);
+        }
+        let response = request.send().await.map_err(ProviderError::from)?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(FetchOutcome::NotModified);
+        }
+        if status != reqwest::StatusCode::OK {
+            return Err(self.map_error(status, response).await);
+        }
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+        let (etag, last_modified) = (header("ETag"), header("Last-Modified"));
+        let payload: GithubIssueResponse = response.json().await.map_err(ProviderError::from)?;
+        Ok(FetchOutcome::Updated {
+            issue: Box::new(self.issue_from_response(payload)),
+            etag,
+            last_modified,
+        })
     }
 
     async fn create(&self, new: NewIssue) -> Result<Issue, ProviderError> {
@@ -809,5 +856,47 @@ mod tests {
         let result = provider_at(&server).comment("#42", "Closed by tudu.").await;
 
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn conditional_fetch_sends_the_cached_etag_and_maps_304_to_not_modified() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/issues/42"))
+            .and(header("If-None-Match", "\"abc\""))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&server)
+            .await;
+
+        let outcome = provider_at(&server)
+            .fetch_conditional("#42", Some("\"abc\""), None)
+            .await
+            .unwrap();
+
+        assert!(matches!(outcome, FetchOutcome::NotModified), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn conditional_fetch_returns_the_fresh_etag() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/issues/42"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"fresh\"")
+                    .set_body_json(issue_response(42, "open")),
+            )
+            .mount(&server)
+            .await;
+
+        let outcome = provider_at(&server)
+            .fetch_conditional("#42", None, None)
+            .await
+            .unwrap();
+
+        match outcome {
+            FetchOutcome::Updated { etag, .. } => assert_eq!(etag.as_deref(), Some("\"fresh\"")),
+            other => panic!("expected Updated, got {other:?}"),
+        }
     }
 }

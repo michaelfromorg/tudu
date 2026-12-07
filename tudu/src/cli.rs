@@ -1137,12 +1137,17 @@ async fn validate_against_providers(
                         etag,
                         last_modified,
                     }) => {
-                        // Record the fresh cache metadata for the next run.
-                        cache.push(CacheMeta {
-                            reference: reference.to_string(),
-                            etag,
-                            last_modified,
-                        });
+                        // Record the fresh cache metadata for the next run,
+                        // but only for open issues: a `304` is read as "still
+                        // open", so caching a closed issue's ETag would hide
+                        // it as clean on the next run.
+                        if !issue.state.is_closed() {
+                            cache.push(CacheMeta {
+                                reference: reference.to_string(),
+                                etag,
+                                last_modified,
+                            });
+                        }
                         if issue.state.is_closed() {
                             entries.push(ValidationEntry {
                                 kind: ValidationKind::Closed,

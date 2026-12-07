@@ -509,7 +509,11 @@ tudu:validate:
 ## Performance
 
 The scanner walks files in parallel with the `ignore` crate and reads each file
-once. Targets from the PRD, verified by `tests/benchmarks.rs`:
+once. Tracker lookups dominate a run's time, so in `mode: sync` scan remembers
+each open issue's `ETag` in `.tudu/state.json` and revalidates it with a
+conditional request next time; GitHub answers `304 Not Modified` without
+spending API rate limit. Targets from the PRD, verified by
+`tests/benchmarks.rs`:
 
 | Scenario | Target | Measured |
 | --- | --- | --- |

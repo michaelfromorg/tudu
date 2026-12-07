@@ -2447,3 +2447,43 @@ async fn per_comment_close_on_delete_survives_the_comment() {
         "TASK-60 closed: {requests:?}\nstdout: {stdout}"
     );
 }
+
+/// A closed issue stays reported as closed on the next scan even though the
+/// tracker would answer a conditional request with `304`: its ETag is never
+/// cached, because `304` is read as "still open".
+#[tokio::test]
+async fn closed_issue_is_not_hidden_by_a_cached_etag() {
+    use wiremock::matchers::header;
+    let github = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/42"))
+        .and(header("If-None-Match", "\"e1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .with_priority(1)
+        .mount(&github)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/42"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"e1\"")
+                .set_body_json(github_issue(42, "closed", "done")),
+        )
+        .mount(&github)
+        .await;
+    let tree = TempTree::new("closed-etag");
+    tree.write(
+        ".tudu.yaml",
+        &format!(
+            "mode: sync\ngithub:\n  owner: acme\n  repo: app\n  token: t\n  base_url: \"{}\"\n",
+            github.uri()
+        ),
+    );
+    tree.write("lib.rs", "// TODO(gh:acme/app#42): done\n");
+    let (_stdout, _stderr, first_ok) = tudu_scan(&tree);
+    assert!(!first_ok, "first scan reports the closed issue");
+
+    let (stdout, _stderr, second_ok) = tudu_scan(&tree);
+
+    assert!(!second_ok, "second scan still reports it: {stdout}");
+}
