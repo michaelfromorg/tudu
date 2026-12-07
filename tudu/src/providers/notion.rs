@@ -70,6 +70,36 @@ fn api_version(database: Option<&NotionDatabaseConfig>) -> &'static str {
     }
 }
 
+/// Maps a failed response to a request about `page_id` onto a [`ProviderError`].
+async fn page_error(response: reqwest::Response, page_id: &str) -> ProviderError {
+    match response.status() {
+        reqwest::StatusCode::NOT_FOUND => {
+            ProviderError::NotFound(format!("notion page '{page_id}' not found"))
+        }
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            ProviderError::Unauthorized
+        }
+        reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            let retry_after = response
+                .headers()
+                .get("Retry-After")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            ProviderError::RateLimited { retry_after }
+        }
+        status if status.is_server_error() => {
+            ProviderError::Network(format!("notion server error ({status})"))
+        }
+        status => {
+            let message = response.text().await.unwrap_or_default();
+            ProviderError::ApiError {
+                status: status.as_u16(),
+                message,
+            }
+        }
+    }
+}
+
 /// The `parent` object that files a new page into `database`.
 fn parent_of(database: &NotionDatabaseConfig) -> serde_json::Value {
     match &database.data_source_id {
@@ -886,34 +916,10 @@ impl NotionProvider {
         let response = self
             .send_with_retry(|| self.client.get(&url).header("Notion-Version", version))
             .await?;
-        let status = response.status();
-        match status {
-            reqwest::StatusCode::OK => response.json().await.map_err(ProviderError::from),
-            reqwest::StatusCode::NOT_FOUND => Err(ProviderError::NotFound(format!(
-                "notion page '{page_id}' not found"
-            ))),
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-                Err(ProviderError::Unauthorized)
-            }
-            reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
-                Err(ProviderError::RateLimited { retry_after })
-            }
-            status if status.is_server_error() => Err(ProviderError::Network(format!(
-                "notion server error ({status})"
-            ))),
-            status => {
-                let message = response.text().await.unwrap_or_default();
-                Err(ProviderError::ApiError {
-                    status: status.as_u16(),
-                    message,
-                })
-            }
+        if response.status() == reqwest::StatusCode::OK {
+            return response.json().await.map_err(ProviderError::from);
         }
+        Err(page_error(response, page_id).await)
     }
 
     /// PATCHes a page's properties and returns the updated page.
@@ -934,34 +940,37 @@ impl NotionProvider {
                     .json(&body)
             })
             .await?;
-        let status = response.status();
-        match status {
-            reqwest::StatusCode::OK => response.json().await.map_err(ProviderError::from),
-            reqwest::StatusCode::NOT_FOUND => Err(ProviderError::NotFound(format!(
-                "notion page '{page_id}' not found"
-            ))),
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-                Err(ProviderError::Unauthorized)
-            }
-            reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
-                Err(ProviderError::RateLimited { retry_after })
-            }
-            status if status.is_server_error() => Err(ProviderError::Network(format!(
-                "notion server error ({status})"
-            ))),
-            status => {
-                let message = response.text().await.unwrap_or_default();
-                Err(ProviderError::ApiError {
-                    status: status.as_u16(),
-                    message,
-                })
-            }
+        if response.status() == reqwest::StatusCode::OK {
+            return response.json().await.map_err(ProviderError::from);
         }
+        Err(page_error(response, page_id).await)
+    }
+
+    /// Adds a comment to a page.
+    async fn comment_page(
+        &self,
+        database: Option<&NotionDatabaseConfig>,
+        page_id: &str,
+        body: &str,
+    ) -> Result<(), ProviderError> {
+        let url = format!("{}/comments", self.base_url);
+        let payload = serde_json::json!({
+            "parent": { "page_id": page_id },
+            "rich_text": [{ "text": { "content": body } }],
+        });
+        let version = api_version(database);
+        let response = self
+            .send_with_retry(|| {
+                self.client
+                    .post(&url)
+                    .header("Notion-Version", version)
+                    .json(&payload)
+            })
+            .await?;
+        if response.status() == reqwest::StatusCode::OK {
+            return Ok(());
+        }
+        Err(page_error(response, page_id).await)
     }
 
     /// Creates a page in `database` and returns the created page.
@@ -1198,6 +1207,14 @@ impl IssueProvider for NotionProvider {
         };
         let page = self.patch_page(database, &page_id, properties).await?;
         Ok(self.issue_from_page(database, None, Some(id.to_string()), page))
+    }
+
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError> {
+        let route = self.resolve(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a notion reference"))
+        })?;
+        let (database, _unique_id, page_id) = self.page_id_for_route(&route).await?;
+        self.comment_page(database, &page_id, body).await
     }
 
     fn parse_ref(&self, s: &str) -> Option<String> {
@@ -1958,5 +1975,35 @@ mod tests {
             .without_retries();
         let error = provider.fetch("TASK-17").await.unwrap_err();
         assert!(matches!(error, ProviderError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn comment_posts_rich_text_on_the_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/databases/db-tasks/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [page_json(17, "TASK", "Done")]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/comments"))
+            .and(body_partial_json(serde_json::json!({
+                "parent": { "page_id": "page-TASK-17" },
+                "rich_text": [{ "text": { "content": "Closed by tudu." } }]
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "c1" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = provider_at(&server)
+            .comment("TASK-17", "Closed by tudu.")
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
     }
 }

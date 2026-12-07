@@ -365,6 +365,23 @@ impl IssueProvider for GithubProvider {
         Ok(self.issue_from_response(payload))
     }
 
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError> {
+        let number = self.resolve_number(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a github issue number"))
+        })?;
+        let url = format!(
+            "{}{}/issues/{number}/comments",
+            self.base_url,
+            self.repo_path()
+        );
+        let request = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "body": body }));
+        self.send(request, reqwest::StatusCode::CREATED).await?;
+        Ok(())
+    }
+
     fn parse_ref(&self, s: &str) -> Option<String> {
         let s = s.trim();
         if let Some(rest) = s.strip_prefix("gh:") {
@@ -774,5 +791,23 @@ mod tests {
         let provider = GithubProvider::new(&config).expect("provider builds");
         let error = provider.fetch("gh:acme/app#42").await.unwrap_err();
         assert!(matches!(error, ProviderError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn comment_posts_the_body_to_the_issue_comments() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/app/issues/42/comments"))
+            .and(body_partial_json(
+                serde_json::json!({ "body": "Closed by tudu." }),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({ "id": 1 })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = provider_at(&server).comment("#42", "Closed by tudu.").await;
+
+        assert!(result.is_ok(), "{result:?}");
     }
 }

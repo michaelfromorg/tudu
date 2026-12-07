@@ -382,6 +382,10 @@ tudu sync --update-from comment --close-on-todo-delete always
 tudu sync --apply --create-on-missing --bidir-default
 ```
 
+When sync closes an issue because its TODO was removed, it also comments on
+the issue with the TODO's last location and the current commit, so the close
+is explained in the tracker.
+
 With `close_on_todo_delete: ask`, `--apply` asks before closing each issue
 whose TODO was removed when run in a terminal; `--yes` approves them all. In
 CI (no terminal) the closes are reported as pending decisions and skipped.

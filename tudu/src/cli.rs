@@ -571,6 +571,8 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
         };
     }
 
+    let commit = crate::origin::head_commit(&basepath);
+
     use std::io::IsTerminal;
     let prompt_on_terminal = |prompt: &str| confirm_on_terminal(prompt);
     let confirm: Option<&(dyn Fn(&str) -> bool + Sync)> =
@@ -590,6 +592,7 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
         confirm,
         apply,
         origin: config.origin.as_deref(),
+        commit: commit.as_deref(),
     };
 
     let result = crate::sync::run_sync(&input).await;

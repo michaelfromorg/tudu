@@ -391,6 +391,23 @@ impl IssueProvider for GitlabProvider {
         Ok(self.issue_from_response(payload))
     }
 
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError> {
+        let iid = self.resolve_iid(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a gitlab issue iid"))
+        })?;
+        let url = format!(
+            "{}/projects/{}/issues/{iid}/notes",
+            self.base_url,
+            self.url_project()
+        );
+        let request = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "body": body }));
+        self.send(request, reqwest::StatusCode::CREATED).await?;
+        Ok(())
+    }
+
     fn parse_ref(&self, s: &str) -> Option<String> {
         let s = s.trim();
         if let Some(rest) = s.strip_prefix("gl:") {
@@ -869,5 +886,23 @@ mod tests {
         assert_eq!(urlencoding("my-project_1.2"), "my-project_1.2");
         assert_eq!(urlencoding("a b"), "a%20b");
         assert_eq!(urlencoding("a/b"), "a%2Fb");
+    }
+
+    #[tokio::test]
+    async fn comment_posts_a_note_on_the_issue() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/projects/group%2Fproject/issues/77/notes"))
+            .and(body_partial_json(
+                serde_json::json!({ "body": "Closed by tudu." }),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({ "id": 1 })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = provider_at(&server).comment("#77", "Closed by tudu.").await;
+
+        assert!(result.is_ok(), "{result:?}");
     }
 }

@@ -497,6 +497,19 @@ impl IssueProvider for JiraProvider {
         self.fetch_by_key(&key).await
     }
 
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError> {
+        let key = self.resolve_key(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a jira issue key"))
+        })?;
+        let url = format!("{}/issue/{key}/comment", self.base_url);
+        let request = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "body": Self::adf_description(body) }));
+        self.send(request, reqwest::StatusCode::CREATED).await?;
+        Ok(())
+    }
+
     fn parse_ref(&self, s: &str) -> Option<String> {
         self.resolve_key(s)
     }
@@ -1196,5 +1209,33 @@ mod tests {
         assert_eq!(content[0]["type"], "paragraph");
         assert_eq!(content[0]["content"][0]["text"], "line one");
         assert_eq!(content[1]["content"][0]["text"], "line two");
+    }
+
+    #[tokio::test]
+    async fn comment_posts_an_adf_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-456/comment"))
+            .and(body_partial_json(serde_json::json!({
+                "body": {
+                    "type": "doc",
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [{ "type": "text", "text": "Closed by tudu." }]
+                    }]
+                }
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({ "id": "1" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = provider_at(&server)
+            .comment("jira:PROJ-456", "Closed by tudu.")
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
     }
 }

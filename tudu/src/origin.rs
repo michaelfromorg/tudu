@@ -1,4 +1,4 @@
-//! Repository origin detection.
+//! Repository origin and commit detection.
 //!
 //! An origin is written `host/path`, e.g. `github.com/org/repo` or
 //! `gitlab.com/group/sub/project`. When `.tudu.yaml` omits `origin`, tudu
@@ -27,6 +27,25 @@ pub fn detect(basepath: &Path) -> Option<String> {
         return None;
     }
     parse_remote_url(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// The short hash of `HEAD` in the git repository containing `basepath`, or
+/// `None` outside a repository or before the first commit.
+pub fn head_commit(basepath: &Path) -> Option<String> {
+    let dir = if basepath.is_dir() {
+        basepath
+    } else {
+        basepath.parent().filter(|p| !p.as_os_str().is_empty())?
+    };
+    let output = git_in(dir)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!commit.is_empty()).then_some(commit)
 }
 
 /// A `git -C dir` command that ignores repository overrides inherited from
@@ -174,5 +193,44 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(detected, Some("github.com/acme/widgets".to_string()));
+    }
+
+    #[test]
+    fn head_commit_is_none_before_the_first_commit() {
+        let dir = std::env::temp_dir().join(format!("tudu-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git_in(&dir).args(["init", "-q"]).output().unwrap();
+
+        let commit = head_commit(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(commit, None);
+    }
+
+    #[test]
+    fn head_commit_is_the_short_hash_of_head() {
+        let dir = std::env::temp_dir().join(format!("tudu-head-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| git_in(&dir).args(args).output().unwrap();
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.test",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let expected = String::from_utf8(git(&["rev-parse", "--short", "HEAD"]).stdout).unwrap();
+
+        let commit = head_commit(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(commit.as_deref(), Some(expected.trim()));
     }
 }

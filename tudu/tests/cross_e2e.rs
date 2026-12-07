@@ -106,6 +106,16 @@ async fn mount_tasks_patch(server: &MockServer, page_id: &str, page: serde_json:
         .await;
 }
 
+/// Mounts Notion's create-comment endpoint, which sync calls after closing an
+/// issue whose TODO was removed.
+async fn mount_comments(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "c1" })))
+        .mount(server)
+        .await;
+}
+
 /// Writes a `.tudu.yaml` wiring a single Notion `tasks` database at `server`.
 fn write_notion_config(tree: &TempTree, server: &MockServer) {
     tree.write(
@@ -750,6 +760,8 @@ async fn cross_022_close_on_delete_policy() {
     )
     .await;
 
+    mount_comments(&server).await;
+
     // always: the close endpoint is called.
     let tree = TempTree::new("cross-022-always");
     write_notion_config(&tree, &server);
@@ -767,6 +779,15 @@ async fn cross_022_close_on_delete_policy() {
     assert!(
         patches >= 1,
         "close (PATCH) called for always: {requests:?}"
+    );
+    let comment = requests
+        .iter()
+        .find(|r| r.url.path() == "/v1/comments")
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .unwrap_or_default();
+    assert!(
+        comment.contains("Closed by tudu: its TODO at"),
+        "closing comment posted: {comment}"
     );
 
     // never: the close endpoint is NOT called.
@@ -2305,6 +2326,7 @@ async fn yes_flag_approves_ask_closes() {
         notion_page(60, "TASK", "Done", "open work"),
     )
     .await;
+    mount_comments(&server).await;
     let tree = TempTree::new("yes-flag");
     write_notion_config(&tree, &server);
     tree.write("lib.rs", "line1\nline2\n");
@@ -2402,6 +2424,7 @@ async fn per_comment_close_on_delete_survives_the_comment() {
         notion_page(60, "TASK", "Done", "open work"),
     )
     .await;
+    mount_comments(&server).await;
     let tree = TempTree::new("per-comment-close");
     write_notion_config(&tree, &server);
     tree.write(

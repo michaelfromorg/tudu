@@ -211,6 +211,25 @@ struct IssueCreatePayload {
     issue: Option<LinearIssue>,
 }
 
+const COMMENT_CREATE_MUTATION: &str = "\
+mutation CommentCreate($input: CommentCreateInput!) {
+  commentCreate(input: $input) { success }
+}";
+
+/// The `data` object of the `commentCreate` mutation.
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+struct CommentCreateData {
+    #[serde(default, rename = "commentCreate")]
+    comment_create: CommentCreatePayload,
+}
+
+/// The `commentCreate` mutation payload.
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+struct CommentCreatePayload {
+    #[serde(default)]
+    success: bool,
+}
+
 /// The `data` object of the `issueUpdate` mutation.
 #[derive(Debug, Default, Deserialize, serde::Serialize)]
 struct IssueUpdateData {
@@ -796,6 +815,25 @@ impl IssueProvider for LinearProvider {
             message: "linear issueUpdate returned no issue".to_string(),
         })?;
         Ok(self.issue_from_response(issue))
+    }
+
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError> {
+        let identifier = self.resolve_identifier(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a linear issue identifier"))
+        })?;
+        // Linear accepts an issue identifier (`ENG-123`) wherever it takes an
+        // issue id, as `issueUpdate` above relies on too.
+        let variables = serde_json::json!({
+            "input": { "issueId": identifier, "body": body }
+        });
+        let data: CommentCreateData = self.graphql(COMMENT_CREATE_MUTATION, variables).await?;
+        if !data.comment_create.success {
+            return Err(ProviderError::ApiError {
+                status: 200,
+                message: "linear commentCreate returned success=false".to_string(),
+            });
+        }
+        Ok(())
     }
 
     fn parse_ref(&self, s: &str) -> Option<String> {
@@ -1627,5 +1665,28 @@ mod tests {
         assert_eq!(parse_reset_to_seconds("0"), Some(0));
         // Non-numeric returns None.
         assert_eq!(parse_reset_to_seconds("not-a-number"), None);
+    }
+
+    #[tokio::test]
+    async fn comment_runs_comment_create_for_the_issue() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(serde_json::json!({
+                "query": COMMENT_CREATE_MUTATION,
+                "variables": { "input": { "issueId": "LIN-123", "body": "Closed by tudu." } }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "commentCreate": { "success": true } }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = provider_at(&server)
+            .comment("LIN-123", "Closed by tudu.")
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
     }
 }

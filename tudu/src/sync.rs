@@ -60,6 +60,9 @@ pub struct SyncInput<'a> {
     /// Repository origin (`github.com/org/repo`), used to link the recorded
     /// source location of a filed issue.
     pub origin: Option<&'a str>,
+    /// The commit the scanned tree is at, named in the comment left on an
+    /// issue closed because its TODO was removed.
+    pub commit: Option<&'a str>,
 }
 
 /// The outcome of a sync run.
@@ -196,6 +199,12 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
                     match entry.provider.close(reference, *reason).await {
                         Ok(_) => {
                             closed.push(reference.to_string());
+                            let note = close_comment(input, reference);
+                            if let Err(error) = entry.provider.comment(reference, &note).await {
+                                errors.push(format!(
+                                    "closed {reference} but could not comment on it: {error}"
+                                ));
+                            }
                             // VAL-SYNC-062: state no longer contains the TODO.
                             new_state.remove(&entry_file_for(input, reference), reference);
                         }
@@ -335,6 +344,23 @@ fn comment_text_for_todo(todos: &[TodoItem], target: &crate::reconciler::TodoTar
     todo_at(todos, target)
         .map(|todo| todo.comment_text.clone())
         .unwrap_or_default()
+}
+
+/// The comment left on an issue tudu closed because its TODO was removed.
+fn close_comment(input: &SyncInput<'_>, reference: &str) -> String {
+    let location = match input.state.find_by_ref(reference) {
+        Some(entry) => format!(
+            "its TODO at `{}:{}`",
+            entry.file.trim_start_matches("./"),
+            entry.line
+        ),
+        None => "its TODO".to_string(),
+    };
+    let commit = input
+        .commit
+        .map(|commit| format!(" as of commit `{commit}`"))
+        .unwrap_or_default();
+    format!("Closed by tudu: {location} was removed{commit}.")
 }
 
 /// Best-effort file path for a state entry being closed: the path stored in
@@ -699,6 +725,7 @@ mod tests {
             confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         };
         let result = run_sync(&input).await;
         assert_eq!(result.created.len(), 1);
@@ -738,6 +765,7 @@ mod tests {
             confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         };
         let result2 = run_sync(&input2).await;
         assert!(
@@ -792,6 +820,7 @@ mod tests {
             confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         };
         let result = run_sync(&input).await;
         assert_eq!(result.closed, vec!["TASK-1"]);
@@ -846,6 +875,7 @@ mod tests {
             confirm: Some(&approve),
             apply: true,
             origin: None,
+            commit: None,
         };
 
         run_sync(&input).await;
@@ -878,6 +908,7 @@ mod tests {
             confirm: Some(&decline),
             apply: true,
             origin: None,
+            commit: None,
         };
 
         let result = run_sync(&input).await;
@@ -916,11 +947,54 @@ mod tests {
             confirm: Some(&record),
             apply: false,
             origin: None,
+            commit: None,
         };
 
         run_sync(&input).await;
 
         assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn closing_an_issue_comments_with_the_todo_location_and_commit() {
+        let (registry, provider) = registry_with(Arc::new(MockProvider::with_issues(
+            "mock",
+            vec![issue("TASK-1", "fix", IssueState::Open)],
+        )));
+        let input = SyncInput {
+            todos: &[],
+            registry: &registry,
+            state: &state_with_removed_task_1(),
+            policy: &SyncConfig {
+                close_on_todo_delete: CloseOnTodoDelete::Always,
+                ..policy()
+            },
+            contents: &BTreeMap::new(),
+            approval: Approval::NonInteractive,
+            confirm: None,
+            apply: true,
+            origin: None,
+            commit: Some("abc1234"),
+        };
+
+        run_sync(&input).await;
+
+        let comments: Vec<(String, String)> = provider
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                MockCall::Comment { id, body } => Some((id, body)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            comments,
+            vec![(
+                "TASK-1".to_string(),
+                "Closed by tudu: its TODO at `src/lib.rs:2` was removed as of commit `abc1234`."
+                    .to_string()
+            )]
+        );
     }
 
     /// VAL-SYNC-063: end-to-end annotate flow (closed issue → annotate TODO).
@@ -951,6 +1025,7 @@ mod tests {
             confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         };
         let result = run_sync(&input).await;
         assert!(!result.writes.applied.is_empty());
@@ -1018,6 +1093,7 @@ mod tests {
             confirm: None,
             apply: false,
             origin: None,
+            commit: None,
         };
         let result = run_sync(&input).await;
         assert_eq!(std::fs::read_to_string(&src).unwrap(), body);
@@ -1078,6 +1154,7 @@ mod tests {
             confirm: None,
             apply: false,
             origin: None,
+            commit: None,
         })
         .await;
         assert_eq!(r1.writes.patches.len(), 1);
@@ -1098,6 +1175,7 @@ mod tests {
             confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         })
         .await;
         assert_eq!(std::fs::read_to_string(&src).unwrap(), new_body);
@@ -1116,6 +1194,7 @@ mod tests {
             confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         })
         .await;
         assert!(r3.writes.applied.is_empty(), "{:?}", r3.writes.applied);
