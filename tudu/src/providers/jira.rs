@@ -440,12 +440,7 @@ impl JiraProvider {
     fn adf_description(description: &str) -> serde_json::Value {
         let paragraphs: Vec<serde_json::Value> = description
             .split('\n')
-            .map(|line| {
-                serde_json::json!({
-                    "type": "paragraph",
-                    "content": [{ "type": "text", "text": line }]
-                })
-            })
+            .map(|line| serde_json::json!({ "type": "paragraph", "content": adf_inline(line) }))
             .collect();
         serde_json::json!({
             "type": "doc",
@@ -453,6 +448,68 @@ impl JiraProvider {
             "content": paragraphs,
         })
     }
+}
+
+/// Converts the inline Markdown tudu writes into descriptions and comments
+/// (`` `code` `` and `[label](url)`, whose label may itself be code) into
+/// ADF text nodes, since Jira shows Markdown literally. Anything else is
+/// plain text.
+fn adf_inline(line: &str) -> Vec<serde_json::Value> {
+    let mut nodes = Vec::new();
+    let mut plain = String::new();
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        let parsed = match c {
+            '`' => rest[1..].find('`').map(|end| {
+                let code = &rest[1..1 + end];
+                (adf_text(code, true, None), 2 + end)
+            }),
+            '[' => rest.find("](").and_then(|middle| {
+                let end = rest[middle + 2..].find(')')?;
+                let label = &rest[1..middle];
+                let url = &rest[middle + 2..middle + 2 + end];
+                let (label, code) = match label.strip_prefix('`').and_then(|l| l.strip_suffix('`'))
+                {
+                    Some(inner) => (inner, true),
+                    None => (label, false),
+                };
+                Some((adf_text(label, code, Some(url)), middle + 3 + end))
+            }),
+            _ => None,
+        };
+        match parsed {
+            Some((node, consumed)) if consumed > 2 => {
+                if !plain.is_empty() {
+                    nodes.push(adf_text(&std::mem::take(&mut plain), false, None));
+                }
+                nodes.push(node);
+                rest = &rest[consumed..];
+            }
+            _ => {
+                plain.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    if !plain.is_empty() {
+        nodes.push(adf_text(&plain, false, None));
+    }
+    nodes
+}
+
+fn adf_text(text: &str, code: bool, link: Option<&str>) -> serde_json::Value {
+    let mut marks = Vec::new();
+    if code {
+        marks.push(serde_json::json!({ "type": "code" }));
+    }
+    if let Some(href) = link {
+        marks.push(serde_json::json!({ "type": "link", "attrs": { "href": href } }));
+    }
+    let mut node = serde_json::json!({ "type": "text", "text": text });
+    if !marks.is_empty() {
+        node["marks"] = serde_json::Value::Array(marks);
+    }
+    node
 }
 
 /// Standard-base64 encodes a byte slice (RFC 4648, `+`/`/` alphabet, padded).
@@ -1659,6 +1716,46 @@ mod tests {
         assert_eq!(content[0]["type"], "paragraph");
         assert_eq!(content[0]["content"][0]["text"], "line one");
         assert_eq!(content[1]["content"][0]["text"], "line two");
+    }
+
+    #[test]
+    fn adf_inline_marks_code_spans() {
+        assert_eq!(
+            serde_json::json!(adf_inline("removed as of `abc123`.")),
+            serde_json::json!([
+                { "type": "text", "text": "removed as of " },
+                { "type": "text", "text": "abc123", "marks": [{ "type": "code" }] },
+                { "type": "text", "text": "." }
+            ])
+        );
+    }
+
+    #[test]
+    fn adf_inline_turns_a_code_label_link_into_a_code_link() {
+        assert_eq!(
+            serde_json::json!(adf_inline("from [`lib.rs:3`](https://x.test/lib.rs#L3).")),
+            serde_json::json!([
+                { "type": "text", "text": "from " },
+                { "type": "text", "text": "lib.rs:3", "marks": [
+                    { "type": "code" },
+                    { "type": "link", "attrs": { "href": "https://x.test/lib.rs#L3" } }
+                ] },
+                { "type": "text", "text": "." }
+            ])
+        );
+    }
+
+    #[test]
+    fn adf_inline_keeps_an_unclosed_backtick_as_text() {
+        assert_eq!(
+            serde_json::json!(adf_inline("a ` b")),
+            serde_json::json!([{ "type": "text", "text": "a ` b" }])
+        );
+    }
+
+    #[test]
+    fn adf_inline_gives_an_empty_line_no_nodes() {
+        assert_eq!(adf_inline(""), Vec::<serde_json::Value>::new());
     }
 
     #[tokio::test]
