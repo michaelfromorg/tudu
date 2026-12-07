@@ -45,16 +45,24 @@ pub struct SyncInput<'a> {
     pub state: &'a StateFile,
     /// The sync policy.
     pub policy: &'a SyncConfig,
-    /// `file path -> current content` for every file the writer may edit.
+    /// `file path -> current content` for every file holding a scanned TODO
+    /// and every still-existing file named in `state`. The writer edits from
+    /// it and the reconciler relocates removed TODOs with it.
     pub contents: &'a BTreeMap<PathBuf, String>,
     /// Approval for `close_on_delete=ask` decisions.
     pub approval: Approval,
+    /// Asks a human to approve one deferred decision (the argument is its
+    /// prompt). Consulted only with `apply`; `None` leaves decisions deferred.
+    pub confirm: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     /// Whether to apply edits/mutations in place (`true`) or write patches
     /// (`false`).
     pub apply: bool,
     /// Repository origin (`github.com/org/repo`), used to link the recorded
     /// source location of a filed issue.
     pub origin: Option<&'a str>,
+    /// The commit the scanned tree is at, named in the comment left on an
+    /// issue closed because its TODO was removed.
+    pub commit: Option<&'a str>,
 }
 
 /// The outcome of a sync run.
@@ -78,15 +86,22 @@ pub struct SyncResult {
 
 /// Runs one sync pass: reconcile, write, mutate providers, update state.
 pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
-    let plan = reconciler::reconcile(
+    let mut plan = reconciler::reconcile(
         input.todos,
         input.registry,
         input.state,
+        input.contents,
         input.policy,
         input.approval,
         input.origin,
     )
     .await;
+
+    if input.apply
+        && let Some(confirm) = input.confirm
+    {
+        resolve_decisions(&mut plan, confirm);
+    }
 
     let mut file_edits: Vec<FileEdit> = plan.file_edits(input.todos);
     let mut created: Vec<Issue> = Vec::new();
@@ -130,6 +145,8 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
                                 input.contents,
                                 Some(new_issue.title.as_str()),
                                 Some(&issue.title),
+                                todo_at(input.todos, target)
+                                    .and_then(reconciler::close_on_delete_attribute),
                             );
                         }
                         Err(error) => errors.push(format!("create for {provider} failed: {error}")),
@@ -161,6 +178,8 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
                                 input.contents,
                                 Some(&todo_text),
                                 Some(&issue.title),
+                                todo_at(input.todos, target)
+                                    .and_then(reconciler::close_on_delete_attribute),
                             );
                         }
                         Err(error) => {
@@ -180,6 +199,12 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
                     match entry.provider.close(reference, *reason).await {
                         Ok(_) => {
                             closed.push(reference.to_string());
+                            let note = close_comment(input, reference);
+                            if let Err(error) = entry.provider.comment(reference, &note).await {
+                                errors.push(format!(
+                                    "closed {reference} but could not comment on it: {error}"
+                                ));
+                            }
                             // VAL-SYNC-062: state no longer contains the TODO.
                             new_state.remove(&entry_file_for(input, reference), reference);
                         }
@@ -213,6 +238,7 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
                 input.contents,
                 Some(&todo_text),
                 Some(&issue.title),
+                reconciler::close_on_delete_attribute(todo),
             );
         }
     }
@@ -242,10 +268,8 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
         .unwrap_or_default()
     };
 
-    // Record a content hash for every file holding a TODO so the next run can
-    // skip unchanged files during incremental scanning (VAL-CROSS-041).
-    for (file, content) in input.contents {
-        new_state.record_file_hash(&file.to_string_lossy(), content);
+    if input.apply {
+        new_state.prune_moved(&live_refs(input.todos));
     }
 
     SyncResult {
@@ -259,6 +283,39 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
     }
 }
 
+/// Turns each deferred close the user approves into a `Close` action.
+fn resolve_decisions(plan: &mut Plan, confirm: &(dyn Fn(&str) -> bool + Sync)) {
+    for action in &mut plan.actions {
+        if let Action::Decision {
+            reference,
+            prompt,
+            provider,
+        } = action
+            && confirm(prompt)
+        {
+            *action = Action::Close {
+                reference: reference.clone(),
+                reason: crate::providers::CloseReason::Completed,
+                provider: provider.clone(),
+            };
+        }
+    }
+}
+
+/// The `(file, ref)` pair of every tracked TODO in the scan.
+pub(crate) fn live_refs(todos: &[TodoItem]) -> Vec<(String, String)> {
+    todos
+        .iter()
+        .filter_map(|todo| {
+            let reference = todo.issue_ref()?;
+            Some((
+                todo.file_path.to_string_lossy().to_string(),
+                reference.to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// Finds the scanned TODO carrying `reference`.
 fn todo_for<'a>(todos: &'a [TodoItem], reference: &str) -> Option<&'a TodoItem> {
     todos
@@ -266,13 +323,38 @@ fn todo_for<'a>(todos: &'a [TodoItem], reference: &str) -> Option<&'a TodoItem> 
         .find(|todo| todo.issue_ref() == Some(reference))
 }
 
-/// The delimiter-stripped comment text for the TODO at `target`.
-fn comment_text_for_todo(todos: &[TodoItem], target: &crate::reconciler::TodoTarget) -> String {
+/// The scanned TODO at `target`'s position.
+fn todo_at<'a>(
+    todos: &'a [TodoItem],
+    target: &crate::reconciler::TodoTarget,
+) -> Option<&'a TodoItem> {
     todos
         .iter()
         .find(|todo| todo.file_path == target.file && todo.line_number == target.line)
+}
+
+/// The delimiter-stripped comment text for the TODO at `target`.
+fn comment_text_for_todo(todos: &[TodoItem], target: &crate::reconciler::TodoTarget) -> String {
+    todo_at(todos, target)
         .map(|todo| todo.comment_text.clone())
         .unwrap_or_default()
+}
+
+/// The comment left on an issue tudu closed because its TODO was removed.
+fn close_comment(input: &SyncInput<'_>, reference: &str) -> String {
+    let location = match input.state.find_by_ref(reference) {
+        Some(entry) => format!(
+            "its TODO at `{}:{}`",
+            entry.file.trim_start_matches("./"),
+            entry.line
+        ),
+        None => "its TODO".to_string(),
+    };
+    let commit = input
+        .commit
+        .map(|commit| format!(" as of commit `{commit}`"))
+        .unwrap_or_default();
+    format!("Closed by tudu: {location} was removed{commit}.")
 }
 
 /// Best-effort file path for a state entry being closed: the path stored in
@@ -298,6 +380,7 @@ fn upsert_state(
     contents: &BTreeMap<PathBuf, String>,
     last_todo_text: Option<&str>,
     last_issue_title: Option<&str>,
+    close_on_delete: Option<bool>,
 ) {
     let content = contents.get(file).map(String::as_str).unwrap_or("");
     let anchor = Anchor::compute(content, line, n);
@@ -311,6 +394,7 @@ fn upsert_state(
         last_seen: Utc::now().to_rfc3339(),
         last_todo_text: last_todo_text.map(str::to_string),
         last_issue_title: last_issue_title.map(str::to_string),
+        close_on_delete,
     });
 }
 
@@ -504,6 +588,7 @@ pub async fn run_file<R: ?Sized + AsyncBufRead + Unpin>(
                     input.contents,
                     Some(&reconciler::todo_human_text(todo)),
                     Some(&issue.title),
+                    reconciler::close_on_delete_attribute(todo),
                 );
             }
             // VAL-CMD-034: a creation failure does not rewrite the TODO.
@@ -631,8 +716,10 @@ mod tests {
             policy: &policy(),
             contents: &map,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         };
         let result = run_sync(&input).await;
         assert_eq!(result.created.len(), 1);
@@ -669,8 +756,10 @@ mod tests {
             policy: &policy(),
             contents: &map2,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         };
         let result2 = run_sync(&input2).await;
         assert!(
@@ -711,6 +800,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("fix".to_string()),
             last_issue_title: Some("fix".to_string()),
+            close_on_delete: None,
         });
         let mut p = policy();
         p.close_on_todo_delete = CloseOnTodoDelete::Always;
@@ -721,8 +811,10 @@ mod tests {
             policy: &p,
             contents: &BTreeMap::new(),
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         };
         let result = run_sync(&input).await;
         assert_eq!(result.closed, vec!["TASK-1"]);
@@ -734,6 +826,168 @@ mod tests {
             provider.calls().iter().any(
                 |c| matches!(c, crate::providers::MockCall::Close { id, .. } if id == "TASK-1")
             )
+        );
+    }
+
+    fn state_with_removed_task_1() -> StateFile {
+        let mut state = StateFile::new();
+        state.upsert(crate::state::TodoEntry {
+            file: "src/lib.rs".to_string(),
+            line: 2,
+            reference: "TASK-1".to_string(),
+            anchor: crate::state::AnchorEntry::from_anchor(crate::anchor::Anchor::compute(
+                "a\n// TODO(TASK-1): fix\nb\n",
+                2,
+                3,
+            )),
+            etag: None,
+            last_modified: None,
+            last_seen: "2025-08-18T00:00:00Z".to_string(),
+            last_todo_text: Some("fix".to_string()),
+            last_issue_title: Some("fix".to_string()),
+            close_on_delete: None,
+        });
+        state
+    }
+
+    #[tokio::test]
+    async fn approved_ask_decision_closes_the_issue() {
+        let (registry, provider) = registry_with(Arc::new(MockProvider::with_issues(
+            "mock",
+            vec![issue("TASK-1", "fix", IssueState::Open)],
+        )));
+        let mut p = policy();
+        p.close_on_todo_delete = CloseOnTodoDelete::Ask;
+        let approve = |_: &str| true;
+        let input = SyncInput {
+            todos: &[],
+            registry: &registry,
+            state: &state_with_removed_task_1(),
+            policy: &p,
+            contents: &BTreeMap::new(),
+            approval: Approval::NonInteractive,
+            confirm: Some(&approve),
+            apply: true,
+            origin: None,
+            commit: None,
+        };
+
+        run_sync(&input).await;
+
+        assert!(
+            provider.calls().iter().any(
+                |c| matches!(c, crate::providers::MockCall::Close { id, .. } if id == "TASK-1")
+            ),
+            "{:?}",
+            provider.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn declined_ask_decision_leaves_the_issue_open() {
+        let (registry, _provider) = registry_with(Arc::new(MockProvider::with_issues(
+            "mock",
+            vec![issue("TASK-1", "fix", IssueState::Open)],
+        )));
+        let mut p = policy();
+        p.close_on_todo_delete = CloseOnTodoDelete::Ask;
+        let decline = |_: &str| false;
+        let input = SyncInput {
+            todos: &[],
+            registry: &registry,
+            state: &state_with_removed_task_1(),
+            policy: &p,
+            contents: &BTreeMap::new(),
+            approval: Approval::NonInteractive,
+            confirm: Some(&decline),
+            apply: true,
+            origin: None,
+            commit: None,
+        };
+
+        let result = run_sync(&input).await;
+
+        assert!(
+            result
+                .plan
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Decision { reference, .. } if reference == "TASK-1")),
+            "{:?}",
+            result.plan.actions
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_decision_is_not_prompted_in_dry_run() {
+        let (registry, _provider) = registry_with(Arc::new(MockProvider::with_issues(
+            "mock",
+            vec![issue("TASK-1", "fix", IssueState::Open)],
+        )));
+        let mut p = policy();
+        p.close_on_todo_delete = CloseOnTodoDelete::Ask;
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let record = |_: &str| {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        };
+        let input = SyncInput {
+            todos: &[],
+            registry: &registry,
+            state: &state_with_removed_task_1(),
+            policy: &p,
+            contents: &BTreeMap::new(),
+            approval: Approval::NonInteractive,
+            confirm: Some(&record),
+            apply: false,
+            origin: None,
+            commit: None,
+        };
+
+        run_sync(&input).await;
+
+        assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn closing_an_issue_comments_with_the_todo_location_and_commit() {
+        let (registry, provider) = registry_with(Arc::new(MockProvider::with_issues(
+            "mock",
+            vec![issue("TASK-1", "fix", IssueState::Open)],
+        )));
+        let input = SyncInput {
+            todos: &[],
+            registry: &registry,
+            state: &state_with_removed_task_1(),
+            policy: &SyncConfig {
+                close_on_todo_delete: CloseOnTodoDelete::Always,
+                ..policy()
+            },
+            contents: &BTreeMap::new(),
+            approval: Approval::NonInteractive,
+            confirm: None,
+            apply: true,
+            origin: None,
+            commit: Some("abc1234"),
+        };
+
+        run_sync(&input).await;
+
+        let comments: Vec<(String, String)> = provider
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                MockCall::Comment { id, body } => Some((id, body)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            comments,
+            vec![(
+                "TASK-1".to_string(),
+                "Closed by tudu: its TODO at `src/lib.rs:2` was removed as of commit `abc1234`."
+                    .to_string()
+            )]
         );
     }
 
@@ -762,8 +1016,10 @@ mod tests {
             policy: &p,
             contents: &map,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         };
         let result = run_sync(&input).await;
         assert!(!result.writes.applied.is_empty());
@@ -813,6 +1069,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("old".to_string()),
             last_issue_title: Some("old".to_string()),
+            close_on_delete: None,
         });
         let mut p = policy();
         p.update_from = UpdateFrom::Issue;
@@ -827,8 +1084,10 @@ mod tests {
             policy: &p,
             contents: &map,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: false,
             origin: None,
+            commit: None,
         };
         let result = run_sync(&input).await;
         assert_eq!(std::fs::read_to_string(&src).unwrap(), body);
@@ -869,6 +1128,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("old".to_string()),
             last_issue_title: Some("old".to_string()),
+            close_on_delete: None,
         });
         let mut p = policy();
         p.update_from = UpdateFrom::Issue;
@@ -885,8 +1145,10 @@ mod tests {
             policy: &p,
             contents: &map,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: false,
             origin: None,
+            commit: None,
         })
         .await;
         assert_eq!(r1.writes.patches.len(), 1);
@@ -904,8 +1166,10 @@ mod tests {
             policy: &p,
             contents: &map2,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         })
         .await;
         assert_eq!(std::fs::read_to_string(&src).unwrap(), new_body);
@@ -921,8 +1185,10 @@ mod tests {
             policy: &p,
             contents: &map3,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
+            commit: None,
         })
         .await;
         assert!(r3.writes.applied.is_empty(), "{:?}", r3.writes.applied);

@@ -92,10 +92,42 @@ pub fn parse_attributes(attributes: &str) -> ParsedAttributes {
         }
     }
 
+    parsed.check_values();
     parsed
 }
 
 impl ParsedAttributes {
+    /// Reports values of known attributes that cannot be used: a `due` that
+    /// is not a `YYYY-MM-DD` date and a `close_on_delete` that is neither
+    /// `true` nor `false`. Checked here so `scan` flags them, not only the
+    /// sync run that would have sent them to a tracker.
+    fn check_values(&mut self) {
+        let mut keys: Vec<&String> = self.values.keys().collect();
+        keys.sort();
+        let mut problems = Vec::new();
+        for key in keys {
+            let TodoAttributeValue::Text(value) = &self.values[key] else {
+                continue;
+            };
+            let expected = match key.as_str() {
+                "due" if chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() => {
+                    "a date as YYYY-MM-DD"
+                }
+                "close_on_delete" if !matches!(value.as_str(), "true" | "false") => "true or false",
+                _ => continue,
+            };
+            if value.is_empty() {
+                continue;
+            }
+            problems.push(TodoProblem::InvalidAttributeValue {
+                key: key.clone(),
+                value: value.clone(),
+                expected,
+            });
+        }
+        self.problems.extend(problems);
+    }
+
     /// Records `key=value`, unquoting the value and reporting what is wrong
     /// with it.
     fn insert(&mut self, key: &str, value: &str) {
@@ -528,6 +560,35 @@ mod tests {
     }
 
     /// Every well-formed list in the contract parses without a problem.
+    #[test]
+    fn an_impossible_due_date_is_a_problem() {
+        assert_eq!(
+            problems("// TODO(TASK-5, due=2025-13-40): bad date"),
+            vec![TodoProblem::InvalidAttributeValue {
+                key: "due".to_string(),
+                value: "2025-13-40".to_string(),
+                expected: "a date as YYYY-MM-DD",
+            }]
+        );
+    }
+
+    #[test]
+    fn a_valid_due_date_is_not_a_problem() {
+        assert!(problems("// TODO(TASK-5, due=2025-02-28): ok").is_empty());
+    }
+
+    #[test]
+    fn a_non_boolean_close_on_delete_is_a_problem() {
+        assert_eq!(
+            problems("// TODO(TASK-5, close_on_delete=maybe): hmm"),
+            vec![TodoProblem::InvalidAttributeValue {
+                key: "close_on_delete".to_string(),
+                value: "maybe".to_string(),
+                expected: "true or false",
+            }]
+        );
+    }
+
     #[test]
     fn well_formed_lists_report_no_problems() {
         for line in [

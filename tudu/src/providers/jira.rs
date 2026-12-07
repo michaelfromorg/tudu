@@ -20,6 +20,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use super::http::{RetryPolicy, send_with_retry};
 use super::{CloseReason, Issue, IssuePatch, IssueProvider, IssueState, NewIssue, ProviderError};
 use crate::config::{JiraConfig, ProviderKind, resolve_token};
 
@@ -107,21 +108,29 @@ pub struct JiraProvider {
     base_url: String,
     server: String,
     project: String,
+    /// How rate limits and transient server errors are retried.
+    retry: RetryPolicy,
 }
 
 impl JiraProvider {
     /// Builds a Jira provider from a [`JiraConfig`].
     ///
-    /// Returns [`ProviderError::Unauthorized`] before any network access when
-    /// no token or email can be resolved.
+    /// Returns [`ProviderError::MissingCredential`] before any network access
+    /// when no token or account email can be resolved. The email comes from
+    /// `email:` in config, else `JIRA_EMAIL`.
     pub fn new(config: &JiraConfig) -> Result<Self, ProviderError> {
         let token = resolve_token(config.token.as_deref(), ProviderKind::Jira)
-            .ok_or(ProviderError::Unauthorized)?;
+            .ok_or_else(|| ProviderError::missing_token(ProviderKind::Jira))?;
         let email = config
             .email
-            .as_deref()
+            .clone()
             .filter(|e| !e.is_empty())
-            .ok_or(ProviderError::Unauthorized)?;
+            .or_else(|| std::env::var("JIRA_EMAIL").ok().filter(|e| !e.is_empty()))
+            .ok_or_else(|| ProviderError::MissingCredential {
+                provider: "jira",
+                what: "account email",
+                hint: "set `email:` on the provider in .tudu.yaml or `JIRA_EMAIL`".to_string(),
+            })?;
 
         let credentials = format!("{email}:{token}");
         let encoded = base64_standard(credentials.as_bytes());
@@ -143,6 +152,7 @@ impl JiraProvider {
             base_url: config.base_url().trim_end_matches('/').to_string(),
             server: config.server.trim_end_matches('/').to_string(),
             project: config.project.clone(),
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -254,7 +264,7 @@ impl JiraProvider {
         request: reqwest::RequestBuilder,
         expected: reqwest::StatusCode,
     ) -> Result<reqwest::Response, ProviderError> {
-        let response = request.send().await.map_err(ProviderError::from)?;
+        let response = send_with_retry(&self.retry, request).await?;
         let status = response.status();
         if status == expected {
             return Ok(response);
@@ -372,7 +382,8 @@ impl IssueProvider for JiraProvider {
         fields.insert("summary".to_string(), serde_json::Value::String(new.title));
         let issue_type = new
             .properties
-            .get("issuetype")
+            .get("prop.issuetype")
+            .or_else(|| new.properties.get("issuetype"))
             .cloned()
             .unwrap_or_else(|| DEFAULT_ISSUE_TYPE.to_string());
         fields.insert(
@@ -403,6 +414,7 @@ impl IssueProvider for JiraProvider {
                 serde_json::Value::String(due.format("%Y-%m-%d").to_string()),
             );
         }
+        insert_prop_fields(&mut fields, &new.properties);
 
         let body = serde_json::json!({ "fields": serde_json::Value::Object(fields) });
         let url = format!("{}/issue", self.base_url);
@@ -434,15 +446,8 @@ impl IssueProvider for JiraProvider {
                 serde_json::Value::String(due.format("%Y-%m-%d").to_string()),
             );
         }
-        // Description updates are not exposed via IssuePatch today; prop.*
-        // overrides are emitted as field values where they look like Jira
-        // fields.
-        for (prop_key, prop_value) in &patch.properties {
-            fields.insert(
-                prop_key.clone(),
-                serde_json::Value::String(prop_value.clone()),
-            );
-        }
+        // Description updates are not exposed via IssuePatch today.
+        insert_prop_fields(&mut fields, &patch.properties);
 
         if !fields.is_empty() {
             let body = serde_json::json!({ "fields": serde_json::Value::Object(fields) });
@@ -502,6 +507,19 @@ impl IssueProvider for JiraProvider {
         self.fetch_by_key(&key).await
     }
 
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError> {
+        let key = self.resolve_key(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a jira issue key"))
+        })?;
+        let url = format!("{}/issue/{key}/comment", self.base_url);
+        let request = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "body": Self::adf_description(body) }));
+        self.send(request, reqwest::StatusCode::CREATED).await?;
+        Ok(())
+    }
+
     fn parse_ref(&self, s: &str) -> Option<String> {
         self.resolve_key(s)
     }
@@ -516,6 +534,23 @@ impl IssueProvider for JiraProvider {
 struct CreatedIssue {
     #[serde(default)]
     key: String,
+}
+
+/// Copies `prop.<field>` overrides into a Jira `fields` object as plain
+/// string values, keyed by the field name without the `prop.` prefix (e.g.
+/// `prop.customfield_10010`). `prop.issuetype` is handled by `create` and other
+/// property keys belong to tudu, not Jira.
+fn insert_prop_fields(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    properties: &std::collections::BTreeMap<String, String>,
+) {
+    for (key, value) in properties {
+        if let Some(field) = key.strip_prefix("prop.")
+            && field != "issuetype"
+        {
+            fields.insert(field.to_string(), serde_json::Value::String(value.clone()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -539,14 +574,16 @@ mod tests {
     }
 
     fn provider_at(server: &MockServer) -> JiraProvider {
-        JiraProvider::new(&config_at(server)).expect("provider builds")
+        let mut provider = JiraProvider::new(&config_at(server)).expect("provider builds");
+        provider.retry = RetryPolicy::NEVER;
+        provider
     }
 
     fn issue_bean(key: &str, status_category: &str) -> serde_json::Value {
         serde_json::json!({
             "id": "10001",
             "key": key,
-            "self": format!("https://jira.example.test/rest/api/3/issue/10001"),
+            "self": "https://jira.example.test/rest/api/3/issue/10001",
             "fields": {
                 "summary": "Issue title",
                 "status": {
@@ -655,7 +692,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_token_is_unauthorized_before_network_access() {
+    async fn missing_token_fails_before_network_access() {
         let server = MockServer::start().await;
         let config = JiraConfig {
             server: "https://jira.example.test".to_string(),
@@ -685,14 +722,14 @@ mod tests {
             }
         }
         match result {
-            Err(ProviderError::Unauthorized) => {}
-            Ok(_) => panic!("expected Unauthorized when no token is available"),
+            Err(ProviderError::MissingCredential { .. }) => {}
+            Ok(_) => panic!("expected MissingCredential when no token is available"),
             Err(other) => panic!("unexpected error: {other}"),
         }
     }
 
     #[tokio::test]
-    async fn missing_email_is_unauthorized_before_network_access() {
+    async fn missing_email_fails_before_network_access() {
         let server = MockServer::start().await;
         let config = JiraConfig {
             server: "https://jira.example.test".to_string(),
@@ -701,10 +738,19 @@ mod tests {
             token: Some("jira-secret".to_string()),
             base_url: Some(format!("{}/rest/api/3", server.uri())),
         };
+        let saved_email = std::env::var("JIRA_EMAIL").ok();
+        unsafe {
+            std::env::remove_var("JIRA_EMAIL");
+        }
         let result = JiraProvider::new(&config);
+        unsafe {
+            if let Some(email) = saved_email {
+                std::env::set_var("JIRA_EMAIL", email);
+            }
+        }
         match result {
-            Err(ProviderError::Unauthorized) => {}
-            Ok(_) => panic!("expected Unauthorized when no email is configured"),
+            Err(ProviderError::MissingCredential { what, .. }) => assert_eq!(what, "account email"),
+            Ok(_) => panic!("expected MissingCredential when no email is configured"),
             Err(other) => panic!("unexpected error: {other}"),
         }
     }
@@ -855,6 +901,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created.identifier, "PROJ-125");
+    }
+
+    #[tokio::test]
+    async fn create_maps_prop_attributes_to_jira_fields() {
+        let server = MockServer::start().await;
+        let expected = serde_json::json!({
+            "fields": {
+                "issuetype": { "name": "Bug" },
+                "customfield_10010": "high",
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(expected))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "10047",
+                "key": "PROJ-126",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-126"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-126", "new")))
+            .mount(&server)
+            .await;
+        let mut new = NewIssue::from_title("Typed");
+        new.properties
+            .insert("prop.issuetype".to_string(), "Bug".to_string());
+        new.properties
+            .insert("prop.customfield_10010".to_string(), "high".to_string());
+
+        let created = provider_at(&server).create(new).await;
+
+        assert_eq!(created.unwrap().identifier, "PROJ-126");
+    }
+
+    #[tokio::test]
+    async fn update_sends_prop_attributes_without_the_prefix() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .and(body_partial_json(serde_json::json!({
+                "fields": { "customfield_10010": "high" }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-456", "indeterminate")),
+            )
+            .mount(&server)
+            .await;
+        let mut patch = IssuePatch::default();
+        patch
+            .properties
+            .insert("prop.customfield_10010".to_string(), "high".to_string());
+
+        let updated = provider_at(&server).update("jira:PROJ-456", patch).await;
+
+        assert_eq!(updated.unwrap().identifier, "PROJ-456");
     }
 
     #[tokio::test]
@@ -1122,5 +1230,33 @@ mod tests {
         assert_eq!(content[0]["type"], "paragraph");
         assert_eq!(content[0]["content"][0]["text"], "line one");
         assert_eq!(content[1]["content"][0]["text"], "line two");
+    }
+
+    #[tokio::test]
+    async fn comment_posts_an_adf_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-456/comment"))
+            .and(body_partial_json(serde_json::json!({
+                "body": {
+                    "type": "doc",
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [{ "type": "text", "text": "Closed by tudu." }]
+                    }]
+                }
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({ "id": "1" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = provider_at(&server)
+            .comment("jira:PROJ-456", "Closed by tudu.")
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
     }
 }

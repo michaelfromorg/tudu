@@ -185,7 +185,7 @@ async fn scan_surfaces_provider_http_failure_as_error_without_panic() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/graphql"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(500).insert_header("Retry-After", "0"))
         .mount(&server)
         .await;
 

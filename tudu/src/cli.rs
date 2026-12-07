@@ -37,6 +37,34 @@ pub enum Command {
     Link(LinkArgs),
     /// Report drift between TODOs and issue tracker state (read-only).
     Status(StatusArgs),
+    /// Store or forget provider tokens in the token cache.
+    #[command(subcommand)]
+    Auth(AuthCommand),
+}
+
+/// `tudu auth` subcommands.
+#[derive(Subcommand, Debug, Clone)]
+pub enum AuthCommand {
+    /// Save a provider's token, read from stdin, to the token cache.
+    Set(AuthArgs),
+    /// Remove a provider's token from the token cache.
+    Remove(AuthArgs),
+}
+
+/// Arguments for `tudu auth set` and `tudu auth remove`.
+#[derive(Parser, Debug, Clone)]
+pub struct AuthArgs {
+    /// The provider's name in `.tudu.yaml` (e.g. `notion` or `my-github`).
+    #[arg(value_name = "PROVIDER")]
+    pub provider: String,
+
+    /// Configuration file to use (defaults to `<basepath>`/.tudu.yaml).
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Directory to look for `.tudu.yaml` in (defaults to the current directory).
+    #[arg(long, value_name = "DIR")]
+    pub basepath: Option<PathBuf>,
 }
 
 /// Arguments for the `tudu scan` subcommand.
@@ -85,9 +113,36 @@ pub struct SyncArgs {
     pub update_from: Option<String>,
 
     /// What happens to an issue whose TODO was deleted: ask, never, or always
-    /// (overrides config `sync.close_on_todo_delete`).
+    /// (overrides config `sync.close_on_todo_delete`). With `ask`, `--apply`
+    /// prompts per issue when stdin is a terminal and defers otherwise.
     #[arg(long, value_name = "POLICY")]
     pub close_on_todo_delete: Option<String>,
+
+    /// Approve every `ask` close without prompting.
+    #[arg(short, long)]
+    pub yes: bool,
+
+    /// File issues for plain untracked TODOs too (overrides config
+    /// `sync.create_on_missing`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub create_on_missing: Option<bool>,
+
+    /// Make two-way sync the default direction for TODOs without a `bidir` or
+    /// `one_way` attribute (overrides config `sync.default_direction`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub bidir_default: Option<bool>,
 
     /// Show verbose output (per-file/provider planning details).
     #[arg(short, long)]
@@ -240,7 +295,7 @@ impl Args {
             Command::Scan(scan) => scan.verbose,
             Command::Sync(sync) => sync.verbose,
             Command::File(file) => file.verbose,
-            Command::Link(_) => false,
+            Command::Link(_) | Command::Auth(_) => false,
             Command::Status(status) => status.verbose,
         }
     }
@@ -254,14 +309,91 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
         Command::File(file_args) => run_file_command(file_args).await,
         Command::Link(link_args) => run_link_command(link_args),
         Command::Status(status_args) => run_status_command(status_args).await,
+        Command::Auth(auth) => run_auth_command(auth),
     }
+}
+
+/// Loads configuration and fills provider tokens from the token cache.
+///
+/// Relative `sync.patch_dir` and `sync.state_file` are resolved against
+/// `basepath` here, so both land in the project however tudu was invoked.
+fn load_config(explicit: Option<&Path>, basepath: &Path) -> anyhow::Result<Config> {
+    let mut config = Config::load(explicit, basepath).context("failed to load configuration")?;
+    config.sync.patch_dir = basepath.join(&config.sync.patch_dir);
+    config.sync.state_file = basepath.join(&config.sync.state_file);
+    if config.auth.auth_type == crate::config::AuthType::ApiToken && !config.providers.is_empty() {
+        let cache = load_token_cache(&config)?;
+        config.fill_tokens_from_cache(&cache);
+    }
+    Ok(config)
+}
+
+fn load_token_cache(config: &Config) -> anyhow::Result<crate::providers::TokenCache> {
+    let path = crate::providers::tokens::expand_tilde(&config.auth.tokens_cache.to_string_lossy());
+    crate::providers::TokenCache::load(&path).context("failed to load the token cache")
+}
+
+/// Runs `tudu auth set|remove`.
+fn run_auth_command(command: &AuthCommand) -> anyhow::Result<()> {
+    let args = match command {
+        AuthCommand::Set(args) | AuthCommand::Remove(args) => args,
+    };
+    let basepath = args.basepath.clone().unwrap_or_else(|| PathBuf::from("."));
+    let config =
+        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    if config.provider(&args.provider).is_none() {
+        let known: Vec<&str> = config.providers.keys().map(String::as_str).collect();
+        anyhow::bail!(
+            "no provider named '{}' in the configuration (configured: {})",
+            args.provider,
+            if known.is_empty() {
+                "none".to_string()
+            } else {
+                known.join(", ")
+            }
+        );
+    }
+    let mut cache = load_token_cache(&config)?;
+    match command {
+        AuthCommand::Set(_) => {
+            let mut token = String::new();
+            std::io::stdin()
+                .read_line(&mut token)
+                .context("failed to read the token from stdin")?;
+            let token = token.trim();
+            if token.is_empty() {
+                anyhow::bail!(
+                    "no token on stdin; pipe it in, e.g. `printenv NOTION_TOKEN | tudu auth set notion`"
+                );
+            }
+            cache.set(&args.provider, token);
+            cache.save().context("failed to save the token cache")?;
+            eprintln!(
+                "Saved token for '{}' to {}",
+                args.provider,
+                cache.path().display()
+            );
+        }
+        AuthCommand::Remove(_) => {
+            if cache.remove(&args.provider).is_none() {
+                eprintln!("No cached token for '{}'", args.provider);
+                return Ok(());
+            }
+            cache.save().context("failed to save the token cache")?;
+            eprintln!(
+                "Removed token for '{}' from {}",
+                args.provider,
+                cache.path().display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Runs the `tudu scan` subcommand.
 async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
     let basepath = args.basepath();
-    let config =
-        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    let config = load_config(args.config.as_deref(), &basepath)?;
 
     let format = resolve_format(args, &config)?;
     let verbose = resolve_verbose(args, &config);
@@ -286,7 +418,7 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
     // provider metadata (ETag/Last-Modified) (VAL-CROSS-043). A corrupt or
     // version-mismatched state is discarded with a warning rather than
     // aborting the scan (VAL-CROSS-040, VAL-CROSS-042, VAL-CROSS-044).
-    let state_path = resolve_state_path(&config, &basepath);
+    let state_path = config.sync.state_file.clone();
     let state = match crate::state::StateFile::load(&state_path) {
         Ok(Some(state)) => state,
         Ok(None) => crate::state::StateFile::new(),
@@ -324,15 +456,9 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
     // `.tudu/state.json` is written, which is tudu's own state, not a source
     // file (VAL-CROSS-070).
     if matches!(config.mode, crate::config::Mode::Sync) {
-        let contents = read_file_contents(&todos);
+        let contents = read_file_contents(&todos, &state);
         let mut new_state = state;
         for todo in &todos {
-            // Record a content hash for every file holding a TODO so the next
-            // run can skip unchanged files (VAL-CROSS-041).
-            let file_str = todo.file_path.to_string_lossy().to_string();
-            if let Some(content) = contents.get(&todo.file_path) {
-                new_state.record_file_hash(&file_str, content);
-            }
             // Upsert a state entry for each tracked TODO with its current
             // anchor so relocation updates the stored line (VAL-CROSS-042).
             if let Some(reference) = todo.issue_ref() {
@@ -346,7 +472,7 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
                     config.sync.anchor_context_lines,
                 );
                 new_state.upsert(crate::state::TodoEntry {
-                    file: file_str,
+                    file: todo.file_path.to_string_lossy().to_string(),
                     line: todo.line_number,
                     reference: reference.to_string(),
                     anchor: crate::state::AnchorEntry::from_anchor(anchor),
@@ -361,9 +487,11 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
                     last_seen: chrono::Utc::now().to_rfc3339(),
                     last_todo_text: Some(todo.comment_text.clone()),
                     last_issue_title: None,
+                    close_on_delete: crate::reconciler::close_on_delete_attribute(todo),
                 });
             }
         }
+        new_state.prune_moved(&crate::sync::live_refs(&todos));
         // Best-effort: a state write failure must not mask scan findings.
         if let Err(error) = new_state.save(&state_path) {
             tracing::warn!(
@@ -393,8 +521,7 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
 /// Runs the `tudu sync` subcommand.
 async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
     let basepath = sync_basepath(args);
-    let config =
-        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    let config = load_config(args.config.as_deref(), &basepath)?;
 
     let format = resolve_sync_format(args, &config)?;
     let verbose = args.verbose || config.output.verbose;
@@ -406,15 +533,19 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
 
     let registry = build_validation_registry(&config)?;
 
-    let state_path = resolve_state_path(&config, &basepath);
+    let state_path = config.sync.state_file.clone();
     let state = crate::state::StateFile::load(&state_path)
         .context("failed to load state")?
         .unwrap_or_default();
 
-    let contents = read_file_contents(&todos);
+    let contents = read_file_contents(&todos, &state);
 
     let apply = args.apply && !args.dry_run;
-    let approval = crate::reconciler::Approval::NonInteractive;
+    let approval = if args.yes {
+        crate::reconciler::Approval::ApproveAll
+    } else {
+        crate::reconciler::Approval::NonInteractive
+    };
 
     // CLI flags override the configured reconciliation policy.
     let mut policy = config.sync.clone();
@@ -428,6 +559,27 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
             anyhow::anyhow!("invalid --close-on-todo-delete value: {err}")
         })?;
     }
+    if let Some(value) = args.create_on_missing {
+        policy.create_on_missing = value;
+    }
+    if let Some(bidir) = args.bidir_default {
+        policy.default_direction = if bidir {
+            crate::config::SyncDirection::Bidir
+        } else {
+            crate::config::SyncDirection::OneWay
+        };
+    }
+
+    let commit = crate::origin::head_commit(&basepath);
+
+    use std::io::IsTerminal;
+    let prompt_on_terminal = |prompt: &str| confirm_on_terminal(prompt);
+    let confirm: Option<&(dyn Fn(&str) -> bool + Sync)> =
+        if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            Some(&prompt_on_terminal)
+        } else {
+            None
+        };
 
     let input = crate::sync::SyncInput {
         todos: &todos,
@@ -436,8 +588,10 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
         policy: &policy,
         contents: &contents,
         approval,
+        confirm,
         apply,
         origin: config.origin.as_deref(),
+        commit: commit.as_deref(),
     };
 
     let result = crate::sync::run_sync(&input).await;
@@ -467,6 +621,18 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Asks `prompt` on stderr and reads a yes/no answer from stdin (default no).
+fn confirm_on_terminal(prompt: &str) -> bool {
+    use std::io::Write;
+    eprint!("{prompt} [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// Whether the sync plan has drift that should gate the exit code.
@@ -510,8 +676,7 @@ fn count_drift_actions(plan: &crate::reconciler::Plan) -> usize {
 /// Runs the `tudu file` subcommand.
 async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
     let basepath = file_basepath(args);
-    let config =
-        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    let config = load_config(args.config.as_deref(), &basepath)?;
 
     let format = resolve_file_format(args, &config)?;
     let verbose = args.verbose || config.output.verbose;
@@ -534,12 +699,12 @@ async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
         ));
     }
 
-    let state_path = resolve_state_path(&config, &basepath);
+    let state_path = config.sync.state_file.clone();
     let state = crate::state::StateFile::load(&state_path)
         .context("failed to load state")?
         .unwrap_or_default();
 
-    let contents = read_file_contents(&todos);
+    let contents = read_file_contents(&todos, &state);
 
     let stdin = tokio::io::stdin();
     let mut stdin_buf = tokio::io::BufReader::new(stdin);
@@ -582,6 +747,11 @@ async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
 
 /// Runs the `tudu link` subcommand.
 fn run_link_command(args: &LinkArgs) -> anyhow::Result<()> {
+    let basepath = args.basepath.clone().unwrap_or_else(|| PathBuf::from("."));
+    let config =
+        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    ensure_reference_routes(&config, &args.id)?;
+
     let result = crate::link::link(&crate::link::LinkInput {
         reference: &args.id,
         file: &args.file,
@@ -595,6 +765,26 @@ fn run_link_command(args: &LinkArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Fails when providers are configured but none would own `reference`, so a
+/// typo like `TAKS-1` is caught before the file is edited. Without providers
+/// any well-formed reference is accepted.
+fn ensure_reference_routes(config: &Config, reference: &str) -> anyhow::Result<()> {
+    if config.providers.is_empty() {
+        return Ok(());
+    }
+    let registry = crate::providers::registry::mock_registry_from_config(config);
+    match registry.route(reference) {
+        Route::Hit(_) => Ok(()),
+        Route::MissingProvider(kind) => {
+            anyhow::bail!("no {kind} provider configured for '{reference}'")
+        }
+        Route::UnknownPrefix(prefix) => {
+            anyhow::bail!("no configured provider uses the '{prefix}' prefix for '{reference}'")
+        }
+        Route::Unroutable => anyhow::bail!("cannot route reference '{reference}'"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `tudu status`
 // ---------------------------------------------------------------------------
@@ -602,8 +792,7 @@ fn run_link_command(args: &LinkArgs) -> anyhow::Result<()> {
 /// Runs the `tudu status` subcommand.
 async fn run_status_command(args: &StatusArgs) -> anyhow::Result<()> {
     let basepath = status_basepath(args);
-    let config =
-        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    let config = load_config(args.config.as_deref(), &basepath)?;
 
     let format = resolve_status_format(args, &config)?;
     let verbose = args.verbose || config.output.verbose;
@@ -620,15 +809,17 @@ async fn run_status_command(args: &StatusArgs) -> anyhow::Result<()> {
 
     let registry = build_validation_registry(&config)?;
 
-    let state_path = resolve_state_path(&config, &basepath);
+    let state_path = config.sync.state_file.clone();
     let state = crate::state::StateFile::load(&state_path)
         .context("failed to load state")?
         .unwrap_or_default();
 
+    let contents = read_file_contents(&todos, &state);
     let input = crate::status::StatusInput {
         todos: &todos,
         registry: &registry,
         state: &state,
+        contents: &contents,
         policy: &config.sync,
         since,
     };
@@ -697,28 +888,27 @@ fn validate_db_name(config: &Config, db: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the current content of every file that holds a TODO.
-fn read_file_contents(todos: &[TodoItem]) -> std::collections::BTreeMap<PathBuf, String> {
+/// Reads the current content of every file that holds a TODO, plus every
+/// still-existing file a state entry points at (so removed TODOs can be
+/// relocated by anchor).
+fn read_file_contents(
+    todos: &[TodoItem],
+    state: &crate::state::StateFile,
+) -> std::collections::BTreeMap<PathBuf, String> {
+    let paths = todos
+        .iter()
+        .map(|todo| todo.file_path.clone())
+        .chain(state.todos.iter().map(|entry| PathBuf::from(&entry.file)));
     let mut map = std::collections::BTreeMap::new();
-    for todo in todos {
-        let path = &todo.file_path;
-        if map.contains_key(path) {
+    for path in paths {
+        if map.contains_key(&path) {
             continue;
         }
-        if let Ok(content) = std::fs::read_to_string(path) {
-            map.insert(path.clone(), content);
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            map.insert(path, content);
         }
     }
     map
-}
-
-/// Resolves the state file path relative to the basepath.
-fn resolve_state_path(config: &Config, basepath: &Path) -> PathBuf {
-    let state_file = &config.sync.state_file;
-    if state_file.is_absolute() {
-        return state_file.clone();
-    }
-    basepath.join(state_file)
 }
 
 /// The path to scan for `tudu sync`, defaulting to the current directory.
@@ -937,12 +1127,17 @@ async fn validate_against_providers(
                         etag,
                         last_modified,
                     }) => {
-                        // Record the fresh cache metadata for the next run.
-                        cache.push(CacheMeta {
-                            reference: reference.to_string(),
-                            etag,
-                            last_modified,
-                        });
+                        // Record the fresh cache metadata for the next run,
+                        // but only for open issues: a `304` is read as "still
+                        // open", so caching a closed issue's ETag would hide
+                        // it as clean on the next run.
+                        if !issue.state.is_closed() {
+                            cache.push(CacheMeta {
+                                reference: reference.to_string(),
+                                etag,
+                                last_modified,
+                            });
+                        }
                         if issue.state.is_closed() {
                             entries.push(ValidationEntry {
                                 kind: ValidationKind::Closed,
@@ -1029,15 +1224,28 @@ async fn validate_against_providers(
 
 /// Builds a validation registry from the configuration.
 ///
-/// Providers that can be instantiated today (Notion and GitHub) are included;
-/// other kinds are added by their own features. Returns an error when a
-/// provider's configuration is present but cannot be built (missing token,
-/// bad database).
+/// Returns an error when a provider's configuration is present but cannot be
+/// built (missing token, bad database). With `auth.type: none`, GitHub and
+/// GitLab are built without credentials and the token-only trackers are
+/// rejected.
 fn build_validation_registry(
     config: &Config,
 ) -> Result<ProviderRegistry, crate::providers::ProviderError> {
+    let anonymous = config.auth.auth_type == crate::config::AuthType::None;
     let mut registry = ProviderRegistry::new();
     for (name, provider_config) in &config.providers {
+        if anonymous
+            && !matches!(
+                provider_config,
+                ProviderConfig::Github(_) | ProviderConfig::Gitlab(_)
+            )
+        {
+            return Err(crate::providers::ProviderError::MissingCredential {
+                provider: provider_config.kind().as_str(),
+                what: "API token",
+                hint: "it has no anonymous access, so `auth.type: none` works only with github and gitlab".to_string(),
+            });
+        }
         match provider_config {
             ProviderConfig::Notion(notion) => {
                 let provider = NotionProvider::from_config(notion)?;
@@ -1057,7 +1265,11 @@ fn build_validation_registry(
                 registry.push(entry);
             }
             ProviderConfig::Github(github) => {
-                let provider = GithubProvider::new(github)?;
+                let provider = if anonymous {
+                    GithubProvider::anonymous(github)?
+                } else {
+                    GithubProvider::new(github)?
+                };
                 let entry = ProviderEntry::new(
                     name.clone(),
                     ProviderKind::Github,
@@ -1066,7 +1278,11 @@ fn build_validation_registry(
                 registry.push(entry);
             }
             ProviderConfig::Gitlab(gitlab) => {
-                let provider = GitlabProvider::new(gitlab)?;
+                let provider = if anonymous {
+                    GitlabProvider::anonymous(gitlab)?
+                } else {
+                    GitlabProvider::new(gitlab)?
+                };
                 let entry = ProviderEntry::new(
                     name.clone(),
                     ProviderKind::Gitlab,
@@ -1094,7 +1310,7 @@ fn build_validation_registry(
             }
         }
     }
-    Ok(registry)
+    Ok(registry.with_hash_shorthand_kind(config.hash_shorthand_kind()))
 }
 
 #[cfg(test)]

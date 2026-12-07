@@ -334,7 +334,7 @@ async fn all_providers_classify_common_failures_consistently() {
         .and(path("/v1/databases/db-tasks/query"))
         .respond_with(
             ResponseTemplate::new(429)
-                .insert_header("Retry-After", "10")
+                .insert_header("Retry-After", "3600")
                 .set_body_json(serde_json::json!({ "message": "rate limited" })),
         )
         .mount(&server)
@@ -348,7 +348,7 @@ async fn all_providers_classify_common_failures_consistently() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/databases/db-tasks/query"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(500).insert_header("Retry-After", "0"))
         .mount(&server)
         .await;
     let notion = NotionProvider::new(&notion_config(&server)).expect("notion builds");
@@ -387,7 +387,7 @@ async fn all_providers_classify_common_failures_consistently() {
         .and(path("/repos/acme/app/issues/42"))
         .respond_with(
             ResponseTemplate::new(429)
-                .insert_header("Retry-After", "10")
+                .insert_header("Retry-After", "3600")
                 .set_body_json(serde_json::json!({ "message": "rate limited" })),
         )
         .mount(&server)
@@ -401,7 +401,7 @@ async fn all_providers_classify_common_failures_consistently() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/42"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(500).insert_header("Retry-After", "0"))
         .mount(&server)
         .await;
     let github = GithubProvider::new(&github_config(&server)).expect("github builds");
@@ -440,7 +440,7 @@ async fn all_providers_classify_common_failures_consistently() {
         .and(path("/projects/group%2Fproject/issues/77"))
         .respond_with(
             ResponseTemplate::new(429)
-                .insert_header("Retry-After", "10")
+                .insert_header("Retry-After", "3600")
                 .set_body_json(serde_json::json!({ "message": "rate limited" })),
         )
         .mount(&server)
@@ -454,7 +454,7 @@ async fn all_providers_classify_common_failures_consistently() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/projects/group%2Fproject/issues/77"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(500).insert_header("Retry-After", "0"))
         .mount(&server)
         .await;
     let gitlab = GitlabProvider::new(&gitlab_config(&server)).expect("gitlab builds");
@@ -493,7 +493,7 @@ async fn all_providers_classify_common_failures_consistently() {
         .and(path("/rest/api/3/issue/PROJ-456"))
         .respond_with(
             ResponseTemplate::new(429)
-                .insert_header("Retry-After", "10")
+                .insert_header("Retry-After", "3600")
                 .set_body_json(serde_json::json!({ "message": "rate limited" })),
         )
         .mount(&server)
@@ -507,7 +507,7 @@ async fn all_providers_classify_common_failures_consistently() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/rest/api/3/issue/PROJ-456"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(500).insert_header("Retry-After", "0"))
         .mount(&server)
         .await;
     let jira = JiraProvider::new(&jira_config(&server)).expect("jira builds");
@@ -546,7 +546,7 @@ async fn all_providers_classify_common_failures_consistently() {
         .and(path("/graphql"))
         .respond_with(
             ResponseTemplate::new(429)
-                .insert_header("Retry-After", "10")
+                .insert_header("Retry-After", "3600")
                 .set_body_json(serde_json::json!({ "errors": [] })),
         )
         .mount(&server)
@@ -560,7 +560,7 @@ async fn all_providers_classify_common_failures_consistently() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/graphql"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(500).insert_header("Retry-After", "0"))
         .mount(&server)
         .await;
     let linear = LinearProvider::new(&linear_config(&server)).expect("linear builds");

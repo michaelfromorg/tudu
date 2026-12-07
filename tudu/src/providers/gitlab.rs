@@ -17,6 +17,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use super::http::{RetryPolicy, send_with_retry};
 use super::{CloseReason, Issue, IssuePatch, IssueProvider, IssueState, NewIssue, ProviderError};
 use crate::config::{GitlabConfig, ProviderKind, resolve_token};
 
@@ -63,6 +64,8 @@ pub struct GitlabProvider {
     base_url: String,
     /// The configured project (numeric ID or `group/project` path), raw form.
     project: String,
+    /// How rate limits and transient server errors are retried.
+    retry: RetryPolicy,
 }
 
 impl GitlabProvider {
@@ -72,13 +75,24 @@ impl GitlabProvider {
     /// no token can be resolved.
     pub fn new(config: &GitlabConfig) -> Result<Self, ProviderError> {
         let token = resolve_token(config.token.as_deref(), ProviderKind::Gitlab)
-            .ok_or(ProviderError::Unauthorized)?;
+            .ok_or_else(|| ProviderError::missing_token(ProviderKind::Gitlab))?;
+        Self::build(config, Some(&token))
+    }
 
+    /// Builds a provider that sends no credentials (`auth.type: none`), for
+    /// public projects. Writes and private projects fail as unauthorized.
+    pub fn anonymous(config: &GitlabConfig) -> Result<Self, ProviderError> {
+        Self::build(config, None)
+    }
+
+    fn build(config: &GitlabConfig, token: Option<&str>) -> Result<Self, ProviderError> {
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "PRIVATE-TOKEN",
-            token.parse().map_err(|_| ProviderError::Unauthorized)?,
-        );
+        if let Some(token) = token {
+            headers.insert(
+                "PRIVATE-TOKEN",
+                token.parse().map_err(|_| ProviderError::Unauthorized)?,
+            );
+        }
 
         let client = reqwest::Client::builder()
             .default_headers(headers)
@@ -89,6 +103,7 @@ impl GitlabProvider {
             client,
             base_url: config.base_url().trim_end_matches('/').to_string(),
             project: config.project.clone(),
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -182,7 +197,7 @@ impl GitlabProvider {
         request: reqwest::RequestBuilder,
         expected: reqwest::StatusCode,
     ) -> Result<reqwest::Response, ProviderError> {
-        let response = request.send().await.map_err(ProviderError::from)?;
+        let response = send_with_retry(&self.retry, request).await?;
         let status = response.status();
         if status == expected {
             return Ok(response);
@@ -391,6 +406,23 @@ impl IssueProvider for GitlabProvider {
         Ok(self.issue_from_response(payload))
     }
 
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError> {
+        let iid = self.resolve_iid(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a gitlab issue iid"))
+        })?;
+        let url = format!(
+            "{}/projects/{}/issues/{iid}/notes",
+            self.base_url,
+            self.url_project()
+        );
+        let request = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "body": body }));
+        self.send(request, reqwest::StatusCode::CREATED).await?;
+        Ok(())
+    }
+
     fn parse_ref(&self, s: &str) -> Option<String> {
         let s = s.trim();
         if let Some(rest) = s.strip_prefix("gl:") {
@@ -431,7 +463,10 @@ mod tests {
     }
 
     fn provider_at(server: &MockServer) -> GitlabProvider {
-        GitlabProvider::new(&config_at(server, "group/project")).expect("provider builds")
+        let mut provider =
+            GitlabProvider::new(&config_at(server, "group/project")).expect("provider builds");
+        provider.retry = RetryPolicy::NEVER;
+        provider
     }
 
     fn issue_response(iid: i64, state: &str) -> serde_json::Value {
@@ -504,7 +539,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_token_is_unauthorized_before_network_access() {
+    async fn missing_token_fails_before_network_access() {
         let server = MockServer::start().await;
         let config = GitlabConfig {
             project: "group/project".to_string(),
@@ -527,8 +562,8 @@ mod tests {
             }
         }
         match result {
-            Err(ProviderError::Unauthorized) => {}
-            Ok(_) => panic!("expected Unauthorized when no token is available"),
+            Err(ProviderError::MissingCredential { .. }) => {}
+            Ok(_) => panic!("expected MissingCredential when no token is available"),
             Err(other) => panic!("unexpected error: {other}"),
         }
     }
@@ -869,5 +904,23 @@ mod tests {
         assert_eq!(urlencoding("my-project_1.2"), "my-project_1.2");
         assert_eq!(urlencoding("a b"), "a%20b");
         assert_eq!(urlencoding("a/b"), "a%2Fb");
+    }
+
+    #[tokio::test]
+    async fn comment_posts_a_note_on_the_issue() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/projects/group%2Fproject/issues/77/notes"))
+            .and(body_partial_json(
+                serde_json::json!({ "body": "Closed by tudu." }),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({ "id": 1 })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = provider_at(&server).comment("#77", "Closed by tudu.").await;
+
+        assert!(result.is_ok(), "{result:?}");
     }
 }

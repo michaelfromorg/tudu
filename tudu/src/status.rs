@@ -26,6 +26,7 @@
 //! state entry (first run) use the current run time and always pass the filter
 //! (VAL-CMD-042).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -71,6 +72,8 @@ pub struct StatusInput<'a> {
     pub registry: &'a ProviderRegistry,
     /// The persisted state at the start of the run.
     pub state: &'a StateFile,
+    /// `file path -> current content`, as for [`crate::sync::SyncInput`].
+    pub contents: &'a BTreeMap<PathBuf, String>,
     /// The sync policy (the reconciler needs it).
     pub policy: &'a SyncConfig,
     /// Optional `--since` date filter (inclusive).
@@ -87,6 +90,7 @@ pub async fn run_status(input: &StatusInput<'_>) -> StatusResult {
         input.todos,
         input.registry,
         input.state,
+        input.contents,
         input.policy,
         Approval::NonInteractive,
         None,
@@ -264,6 +268,7 @@ mod tests {
             last_seen: last_seen.to_string(),
             last_todo_text: Some("old".to_string()),
             last_issue_title: Some("old".to_string()),
+            close_on_delete: None,
         }
     }
 
@@ -310,6 +315,7 @@ mod tests {
             todos: &todos,
             registry: &registry,
             state: &state,
+            contents: &BTreeMap::new(),
             policy: &policy(),
             since: None,
         };
@@ -351,6 +357,7 @@ mod tests {
             todos: &todos,
             registry: &registry,
             state: &state,
+            contents: &BTreeMap::new(),
             policy: &policy(),
             since: None,
         };
@@ -400,6 +407,7 @@ mod tests {
             todos: &todos,
             registry: &registry,
             state: &state,
+            contents: &BTreeMap::new(),
             policy: &policy(),
             since: Some(NaiveDate::from_ymd_opt(2025, 8, 1).unwrap()),
         };
@@ -443,6 +451,7 @@ mod tests {
             todos: &todos,
             registry: &registry,
             state: &state,
+            contents: &BTreeMap::new(),
             policy: &policy(),
             since: Some(NaiveDate::from_ymd_opt(2025, 8, 1).unwrap()),
         };
@@ -486,6 +495,7 @@ mod tests {
             todos: &todos,
             registry: &registry,
             state: &state,
+            contents: &BTreeMap::new(),
             policy: &policy(),
             since: None,
         };
@@ -541,6 +551,7 @@ mod tests {
             todos: &todos,
             registry: &registry,
             state: &state,
+            contents: &BTreeMap::new(),
             policy: &policy(),
             since: None,
         };
@@ -561,6 +572,7 @@ mod tests {
             todos: &todos,
             registry: &registry,
             state: &state,
+            contents: &BTreeMap::new(),
             policy: &policy(),
             since: None,
         };

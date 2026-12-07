@@ -89,6 +89,16 @@ pub enum TodoProblem {
         /// The name of the attribute holding the unterminated value.
         key: String,
     },
+    /// `TODO(TASK-1, due=2025-13-40):` — a known attribute with a value it
+    /// cannot take.
+    InvalidAttributeValue {
+        /// The attribute's name.
+        key: String,
+        /// The value as written.
+        value: String,
+        /// What the attribute accepts.
+        expected: &'static str,
+    },
 }
 
 impl TodoProblem {
@@ -108,6 +118,11 @@ impl TodoProblem {
             Self::UnterminatedQuote { key } => {
                 format!("attribute '{key}' has an unterminated quote; expected {key}=\"<value>\"")
             }
+            Self::InvalidAttributeValue {
+                key,
+                value,
+                expected,
+            } => format!("attribute '{key}={value}' is invalid; expected {expected}"),
         }
     }
 }

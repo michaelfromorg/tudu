@@ -106,6 +106,16 @@ async fn mount_tasks_patch(server: &MockServer, page_id: &str, page: serde_json:
         .await;
 }
 
+/// Mounts Notion's create-comment endpoint, which sync calls after closing an
+/// issue whose TODO was removed.
+async fn mount_comments(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "c1" })))
+        .mount(server)
+        .await;
+}
+
 /// Writes a `.tudu.yaml` wiring a single Notion `tasks` database at `server`.
 fn write_notion_config(tree: &TempTree, server: &MockServer) {
     tree.write(
@@ -284,7 +294,6 @@ fn write_state_entry(
             "last_todo_text": last_todo_text,
             "last_issue_title": last_issue_title
         }],
-        "file_hashes": {}
     });
     tree.write(".tudu/state.json", &format!("{state}"));
 }
@@ -750,6 +759,8 @@ async fn cross_022_close_on_delete_policy() {
     )
     .await;
 
+    mount_comments(&server).await;
+
     // always: the close endpoint is called.
     let tree = TempTree::new("cross-022-always");
     write_notion_config(&tree, &server);
@@ -767,6 +778,15 @@ async fn cross_022_close_on_delete_policy() {
     assert!(
         patches >= 1,
         "close (PATCH) called for always: {requests:?}"
+    );
+    let comment = requests
+        .iter()
+        .find(|r| r.url.path() == "/v1/comments")
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .unwrap_or_default();
+    assert!(
+        comment.contains("Closed by tudu: its TODO at"),
+        "closing comment posted: {comment}"
     );
 
     // never: the close endpoint is NOT called.
@@ -1261,107 +1281,30 @@ async fn cross_040_first_run_creates_state() {
     assert!(entry["last_seen"].is_string());
 }
 
-/// VAL-CROSS-041: second run uses state for incremental scanning; output is
-/// identical for unchanged files, and the state's file-hash mechanism
-/// correctly distinguishes unchanged (skippable) files from changed
-/// (rescan) files.
+/// VAL-CROSS-041: repeated runs over unchanged files give identical output,
+/// and untracked TODOs add no provider load.
 #[tokio::test]
-async fn cross_041_incremental_uses_state() {
+async fn cross_041_repeated_runs_are_stable() {
     let server = MockServer::start().await;
     mount_tasks_query(&server, notion_page(123, "TASK", "In Progress", "task 123")).await;
-
     let tree = TempTree::new("cross-041");
     write_notion_config(&tree, &server);
-    // Two files: `lib.rs` holds the tracked TODO (unchanged across runs);
-    // `helper.rs` holds an untracked TODO that we edit between runs.
     tree.write("lib.rs", "// TODO(TASK-123): task 123\n");
     tree.write("helper.rs", "// TODO: helper one\n");
-
-    // First run creates state with file hashes for both files.
     let _ = tudu_sync_apply(&tree);
-    let state_path = tree.join(".tudu/state.json");
-    let state1: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    assert!(
-        state1["file_hashes"]
-            .as_object()
-            .is_some_and(|m| !m.is_empty()),
-        "state records file hashes: {state1}"
-    );
 
-    // Capture the hash of the unchanged file so we can prove the skip
-    // mechanism would skip it on the next run.
-    let lib_hash = state1["file_hashes"]
-        .as_object()
-        .and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.ends_with("lib.rs"))
-                .map(|(_, v)| v.as_str().unwrap().to_string())
-        })
-        .expect("lib.rs hash recorded");
-
-    // Edit `helper.rs` (the non-tracked file) so its content hash changes.
-    fs::write(
-        tree.join("helper.rs"),
-        "// TODO: helper one\n// TODO: helper two\n",
-    )
-    .unwrap();
-
-    // Second scan produces the same TODO listing for the unchanged file.
     let (stdout1, _stderr1, _ok1) = tudu_scan(&tree);
     let (stdout2, _stderr2, _ok2) = tudu_scan(&tree);
+
     assert_eq!(stdout1, stdout2, "identical output across runs");
-
-    // The state's file-hash mechanism proves unchanged files are skipped:
-    // `lib.rs`'s hash is stable (so `plan_incremental` would place it in
-    // `skipped`), while `helper.rs`'s hash changed (so it would be rescanned).
-    let state2: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    let lib_hash2 = state2["file_hashes"]
-        .as_object()
-        .and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.ends_with("lib.rs"))
-                .map(|(_, v)| v.as_str().unwrap().to_string())
-        })
-        .expect("lib.rs hash still recorded");
-    assert_eq!(
-        lib_hash, lib_hash2,
-        "unchanged file's hash is stable → skippable by the incremental planner"
-    );
-    let helper_hash2 = state2["file_hashes"]
-        .as_object()
-        .and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.ends_with("helper.rs"))
-                .map(|(_, v)| v.as_str().unwrap().to_string())
-        })
-        .expect("helper.rs hash recorded");
-    let helper_hash1 = state1["file_hashes"].as_object().and_then(|m| {
-        m.iter()
-            .find(|(k, _)| k.ends_with("helper.rs"))
-            .map(|(_, v)| v.as_str().unwrap().to_string())
-    });
-    assert_ne!(
-        helper_hash1.map(|s| s.to_string()),
-        Some(helper_hash2.clone()),
-        "changed file's hash differs → rescanned by the incremental planner"
-    );
-
-    // Mock-fetch-count: the tracked TODO (TASK-123) is validated once per
-    // scan (and once during the initial `sync --apply`), so the query
-    // endpoint is hit exactly three times — one per run that validates.
-    // Untracked TODOs never trigger a fetch, proving unchanged untracked
-    // files add no provider load.
+    // The tracked TODO is validated once per run (sync --apply + 2 scans);
+    // the untracked one never triggers a fetch.
     let requests = server.received_requests().await.unwrap();
     let queries = requests
         .iter()
         .filter(|r| r.url.as_str().ends_with("/v1/databases/db-tasks/query"))
         .count();
-    assert_eq!(
-        queries, 3,
-        "one fetch per validating run (sync --apply + 2 scans): {requests:?}"
-    );
+    assert_eq!(queries, 3, "one fetch per validating run: {requests:?}");
 }
 
 /// VAL-CROSS-042: state relocates a TODO after line shifts (line updated,
@@ -1570,7 +1513,7 @@ async fn cross_050_provider_error_continues() {
     // Notion returns 500.
     Mock::given(method("POST"))
         .and(path("/v1/databases/db-tasks/query"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(500).insert_header("Retry-After", "0"))
         .mount(&notion)
         .await;
     // GitHub responds normally.
@@ -1635,9 +1578,13 @@ async fn cross_051_apply_error_partial_report() {
     .await;
     Mock::given(method("PATCH"))
         .and(path("/v1/pages/page-TASK-2"))
-        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
-            "message": "internal server error"
-        })))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .insert_header("Retry-After", "0")
+                .set_body_json(serde_json::json!({
+                    "message": "internal server error"
+                })),
+        )
         .mount(&server)
         .await;
 
@@ -1671,7 +1618,6 @@ async fn cross_051_apply_error_partial_report() {
                 "last_issue_title": "task two"
             }
         ],
-        "file_hashes": {}
     });
     tree.write(".tudu/state.json", &format!("{state}"));
 
@@ -2255,5 +2201,241 @@ async fn cross_074_ignore_rules_honored_across_commands() {
             .any(|r| String::from_utf8_lossy(&r.body).contains("TASK-2")
                 || String::from_utf8_lossy(&r.body).contains("TASK-3")),
         "no fetches for ignored TODOs: {requests:?}"
+    );
+}
+
+/// A tracked TODO whose ref is mistyped in place is not mistaken for a removed
+/// TODO: with close_on_delete=always the issue stays open and sync warns.
+#[tokio::test]
+async fn ref_edited_in_place_does_not_close_the_old_issue() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(60, "TASK", "In Progress", "open work")).await;
+    mount_tasks_patch(
+        &server,
+        "page-TASK-60",
+        notion_page(60, "TASK", "Done", "open work"),
+    )
+    .await;
+    let tree = TempTree::new("ref-edited-in-place");
+    write_notion_config(&tree, &server);
+    let original = "fn a() {}\nfn b() {}\nfn c() {}\n// TODO(TASK-60): open work\nfn d() {}\nfn e() {}\nfn f() {}\n";
+    tree.write("lib.rs", original);
+    let (_stdout, stderr, ok) = tudu_sync_apply(&tree);
+    assert!(ok, "first sync records state: {stderr}");
+    tree.write(
+        "lib.rs",
+        &original.replace("TODO(TASK-60)", "TODO(TASK-6O)"),
+    );
+
+    let (stdout, _stderr, _ok) = run(
+        &tree,
+        &["sync", "--apply", "--close-on-todo-delete", "always"],
+        Some(&tree),
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests.iter().any(|r| r.method == "PATCH"),
+        "TASK-60 must not be closed: {requests:?}\nstdout: {stdout}"
+    );
+}
+
+/// `--yes` approves `close_on_delete=ask` closes without a prompt.
+#[tokio::test]
+async fn yes_flag_approves_ask_closes() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(60, "TASK", "In Progress", "open work")).await;
+    mount_tasks_patch(
+        &server,
+        "page-TASK-60",
+        notion_page(60, "TASK", "Done", "open work"),
+    )
+    .await;
+    mount_comments(&server).await;
+    let tree = TempTree::new("yes-flag");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "line1\nline2\n");
+    write_state_entry(&tree, "lib.rs", 2, "TASK-60", "open work", "open work");
+
+    let (_stdout, stderr, ok) = run(
+        &tree,
+        &["sync", "--apply", "--close-on-todo-delete", "ask", "--yes"],
+        Some(&tree),
+    );
+
+    assert!(ok, "{stderr}");
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().any(|r| r.method == "PATCH"),
+        "close (PATCH) called: {requests:?}"
+    );
+}
+
+/// Without a terminal or `--yes`, `ask` defers instead of closing.
+#[tokio::test]
+async fn ask_without_terminal_or_yes_defers() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(60, "TASK", "In Progress", "open work")).await;
+    let tree = TempTree::new("ask-defers");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "line1\nline2\n");
+    write_state_entry(&tree, "lib.rs", 2, "TASK-60", "open work", "open work");
+
+    let (stdout, _stderr, _ok) = run(
+        &tree,
+        &["sync", "--apply", "--close-on-todo-delete", "ask"],
+        Some(&tree),
+    );
+
+    assert!(stdout.contains("decision"), "{stdout}");
+}
+
+/// `--create-on-missing` plans issues for plain untracked TODOs.
+#[tokio::test]
+async fn create_on_missing_flag_plans_issues_for_untracked_todos() {
+    let server = MockServer::start().await;
+    let tree = TempTree::new("create-on-missing-flag");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "// TODO: add retries\n");
+
+    let (stdout, _stderr, _ok) = run(&tree, &["sync", "--create-on-missing"], Some(&tree));
+
+    assert!(stdout.contains("create:"), "{stdout}");
+}
+
+/// `--bidir-default` lets issue-side title changes rewrite plain TODOs.
+#[tokio::test]
+async fn bidir_default_flag_allows_issue_to_comment_rewrites() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(70, "TASK", "In Progress", "new title")).await;
+    let tree = TempTree::new("bidir-default-flag");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "// TODO(TASK-70): old title\n");
+    write_state_entry(&tree, "lib.rs", 1, "TASK-70", "old title", "old title");
+
+    let (stdout, _stderr, _ok) = run(
+        &tree,
+        &["sync", "--update-from", "issue", "--bidir-default"],
+        Some(&tree),
+    );
+
+    assert!(stdout.contains("rewrite:"), "{stdout}");
+}
+
+/// Without `--bidir-default`, the same drift is blocked by one-way sync.
+#[tokio::test]
+async fn one_way_default_blocks_issue_to_comment_rewrites() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(70, "TASK", "In Progress", "new title")).await;
+    let tree = TempTree::new("one-way-default");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "// TODO(TASK-70): old title\n");
+    write_state_entry(&tree, "lib.rs", 1, "TASK-70", "old title", "old title");
+
+    let (stdout, _stderr, _ok) = run(&tree, &["sync", "--update-from", "issue"], Some(&tree));
+
+    assert!(!stdout.contains("rewrite:"), "{stdout}");
+}
+
+/// A TODO's own `close_on_delete` is remembered in state, so deleting the
+/// comment closes its issue even when the run-wide policy is `never`.
+#[tokio::test]
+async fn per_comment_close_on_delete_survives_the_comment() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(60, "TASK", "In Progress", "open work")).await;
+    mount_tasks_patch(
+        &server,
+        "page-TASK-60",
+        notion_page(60, "TASK", "Done", "open work"),
+    )
+    .await;
+    mount_comments(&server).await;
+    let tree = TempTree::new("per-comment-close");
+    write_notion_config(&tree, &server);
+    tree.write(
+        "lib.rs",
+        "fn a() {}\n// TODO(TASK-60, close_on_delete): open work\nfn b() {}\n",
+    );
+    let (_stdout, stderr, ok) = tudu_sync_apply(&tree);
+    assert!(ok, "first sync records state: {stderr}");
+    tree.write("lib.rs", "fn a() {}\nfn b() {}\n");
+
+    let (stdout, _stderr, _ok) = run(
+        &tree,
+        &["sync", "--apply", "--close-on-todo-delete", "never"],
+        Some(&tree),
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().any(|r| r.method == "PATCH"),
+        "TASK-60 closed: {requests:?}\nstdout: {stdout}"
+    );
+}
+
+/// A closed issue stays reported as closed on the next scan even though the
+/// tracker would answer a conditional request with `304`: its ETag is never
+/// cached, because `304` is read as "still open".
+#[tokio::test]
+async fn closed_issue_is_not_hidden_by_a_cached_etag() {
+    use wiremock::matchers::header;
+    let github = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/42"))
+        .and(header("If-None-Match", "\"e1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .with_priority(1)
+        .mount(&github)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/42"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"e1\"")
+                .set_body_json(github_issue(42, "closed", "done")),
+        )
+        .mount(&github)
+        .await;
+    let tree = TempTree::new("closed-etag");
+    tree.write(
+        ".tudu.yaml",
+        &format!(
+            "mode: sync\ngithub:\n  owner: acme\n  repo: app\n  token: t\n  base_url: \"{}\"\n",
+            github.uri()
+        ),
+    );
+    tree.write("lib.rs", "// TODO(gh:acme/app#42): done\n");
+    let (_stdout, _stderr, first_ok) = tudu_scan(&tree);
+    assert!(!first_ok, "first scan reports the closed issue");
+
+    let (stdout, _stderr, second_ok) = tudu_scan(&tree);
+
+    assert!(!second_ok, "second scan still reports it: {stdout}");
+}
+
+/// Patches are written under `--basepath`, next to the state file, even when
+/// tudu runs from another directory.
+#[tokio::test]
+async fn patches_land_under_the_basepath() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(50, "TASK", "Done", "done work")).await;
+    let tree = TempTree::new("patch-basepath");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "// TODO(TASK-50): done work\n");
+    let elsewhere = TempTree::new("patch-basepath-cwd");
+
+    let (stdout, stderr, _ok) = run(
+        &tree,
+        &["sync", "--basepath", tree.path().to_str().unwrap()],
+        Some(&elsewhere),
+    );
+
+    let patches: Vec<_> = fs::read_dir(tree.join(".tudu/patches"))
+        .map(|entries| entries.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+    assert_eq!(patches.len(), 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        !elsewhere.join(".tudu").exists(),
+        "nothing written in the cwd"
     );
 }

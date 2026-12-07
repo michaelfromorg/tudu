@@ -416,3 +416,23 @@ fn a_missing_path_exits_non_zero_with_a_clear_error() {
         "nothing is printed on stdout"
     );
 }
+
+/// `scan` flags an attribute value that sync could never send, so CI catches
+/// it before a sync run does.
+#[test]
+fn scan_reports_an_invalid_due_date_as_malformed() {
+    let tree = TempTree::new("scan-bad-due");
+    tree.write(".tudu.yaml", NO_PROVIDERS);
+    tree.write("lib.rs", "// TODO(TASK-5, due=2025-13-40): bad date\n");
+
+    let run = scan(&tree, &[]);
+
+    assert!(!run.success);
+    assert!(
+        run.stdout
+            .contains("attribute 'due=2025-13-40' is invalid; expected a date as YYYY-MM-DD"),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+}

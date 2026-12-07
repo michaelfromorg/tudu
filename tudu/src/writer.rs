@@ -157,7 +157,7 @@ fn group_by_file(edits: &[FileEdit]) -> Vec<(PathBuf, Vec<FileEdit>)> {
     }
     let mut out: Vec<(PathBuf, Vec<FileEdit>)> = map.into_iter().collect();
     for (_, edits) in &mut out {
-        edits.sort_by(|a, b| b.line.cmp(&a.line));
+        edits.sort_by_key(|e| std::cmp::Reverse(e.line));
     }
     out
 }

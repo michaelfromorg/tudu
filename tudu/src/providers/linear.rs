@@ -22,6 +22,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use super::http::{RetryPolicy, send_with_retry};
 use super::{CloseReason, Issue, IssuePatch, IssueProvider, IssueState, NewIssue, ProviderError};
 use crate::config::{LinearConfig, ProviderKind, resolve_token};
 
@@ -211,6 +212,25 @@ struct IssueCreatePayload {
     issue: Option<LinearIssue>,
 }
 
+const COMMENT_CREATE_MUTATION: &str = "\
+mutation CommentCreate($input: CommentCreateInput!) {
+  commentCreate(input: $input) { success }
+}";
+
+/// The `data` object of the `commentCreate` mutation.
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+struct CommentCreateData {
+    #[serde(default, rename = "commentCreate")]
+    comment_create: CommentCreatePayload,
+}
+
+/// The `commentCreate` mutation payload.
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+struct CommentCreatePayload {
+    #[serde(default)]
+    success: bool,
+}
+
 /// The `data` object of the `issueUpdate` mutation.
 #[derive(Debug, Default, Deserialize, serde::Serialize)]
 struct IssueUpdateData {
@@ -255,6 +275,8 @@ pub struct LinearProvider {
     client: reqwest::Client,
     base_url: String,
     team: Option<String>,
+    /// How rate limits and transient server errors are retried.
+    retry: RetryPolicy,
 }
 
 impl LinearProvider {
@@ -264,7 +286,7 @@ impl LinearProvider {
     /// no API key can be resolved.
     pub fn new(config: &LinearConfig) -> Result<Self, ProviderError> {
         let key = resolve_token(config.token.as_deref(), ProviderKind::Linear)
-            .ok_or(ProviderError::Unauthorized)?;
+            .ok_or_else(|| ProviderError::missing_token(ProviderKind::Linear))?;
 
         let mut headers = reqwest::header::HeaderMap::new();
         // Linear uses a bare API key (no `Bearer` prefix).
@@ -288,6 +310,7 @@ impl LinearProvider {
             client,
             base_url: config.base_url().trim_end_matches('/').to_string(),
             team: config.team.clone(),
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -405,7 +428,7 @@ impl LinearProvider {
             "variables": variables,
         });
         let request = self.client.post(&self.base_url).json(&body);
-        let response = request.send().await.map_err(ProviderError::from)?;
+        let response = send_with_retry(&self.retry, request).await?;
         let status = response.status();
 
         // Linear returns HTTP 400 for rate-limit errors (with a GraphQL
@@ -798,6 +821,25 @@ impl IssueProvider for LinearProvider {
         Ok(self.issue_from_response(issue))
     }
 
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError> {
+        let identifier = self.resolve_identifier(id).ok_or_else(|| {
+            ProviderError::NotFound(format!("reference '{id}' is not a linear issue identifier"))
+        })?;
+        // Linear accepts an issue identifier (`ENG-123`) wherever it takes an
+        // issue id, as `issueUpdate` above relies on too.
+        let variables = serde_json::json!({
+            "input": { "issueId": identifier, "body": body }
+        });
+        let data: CommentCreateData = self.graphql(COMMENT_CREATE_MUTATION, variables).await?;
+        if !data.comment_create.success {
+            return Err(ProviderError::ApiError {
+                status: 200,
+                message: "linear commentCreate returned success=false".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     fn parse_ref(&self, s: &str) -> Option<String> {
         self.resolve_identifier(s)
     }
@@ -826,7 +868,9 @@ mod tests {
     }
 
     fn provider_at(server: &MockServer) -> LinearProvider {
-        LinearProvider::new(&config_at(server)).expect("provider builds")
+        let mut provider = LinearProvider::new(&config_at(server)).expect("provider builds");
+        provider.retry = RetryPolicy::NEVER;
+        provider
     }
 
     fn offline_provider() -> LinearProvider {
@@ -919,7 +963,7 @@ mod tests {
             }
         }
         match result {
-            Err(ProviderError::Unauthorized) => {}
+            Err(ProviderError::MissingCredential { .. }) => {}
             Ok(_) => panic!("expected Unauthorized when no API key is available"),
             Err(other) => panic!("unexpected error: {other}"),
         }
@@ -1627,5 +1671,28 @@ mod tests {
         assert_eq!(parse_reset_to_seconds("0"), Some(0));
         // Non-numeric returns None.
         assert_eq!(parse_reset_to_seconds("not-a-number"), None);
+    }
+
+    #[tokio::test]
+    async fn comment_runs_comment_create_for_the_issue() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(serde_json::json!({
+                "query": COMMENT_CREATE_MUTATION,
+                "variables": { "input": { "issueId": "LIN-123", "body": "Closed by tudu." } }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "commentCreate": { "success": true } }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = provider_at(&server)
+            .comment("LIN-123", "Closed by tudu.")
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
     }
 }

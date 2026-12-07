@@ -303,9 +303,21 @@ pub enum ProviderError {
     #[error("issue not found: {0}")]
     NotFound(String),
 
-    /// The token is missing, expired, or rejected by the tracker.
+    /// The tracker rejected the token (expired, revoked, or wrong).
     #[error("unauthorized; check the API token for this provider")]
     Unauthorized,
+
+    /// A credential (token, account email) was not found anywhere, so no
+    /// request was sent.
+    #[error("no {what} for {provider}; {hint}")]
+    MissingCredential {
+        /// The provider kind, e.g. `github`.
+        provider: &'static str,
+        /// What is missing, e.g. `API token`.
+        what: &'static str,
+        /// Where it can be supplied.
+        hint: String,
+    },
 
     /// The token is valid but the account lacks permission for the action.
     #[error("forbidden; the account lacks permission for this action")]
@@ -348,7 +360,28 @@ impl ProviderError {
 
     /// Whether the error is an authentication or permission problem.
     pub fn is_auth_error(&self) -> bool {
-        matches!(self, Self::Unauthorized | Self::Forbidden)
+        matches!(
+            self,
+            Self::Unauthorized | Self::Forbidden | Self::MissingCredential { .. }
+        )
+    }
+
+    /// The error for a provider of `kind` that found no token.
+    pub fn missing_token(kind: crate::config::ProviderKind) -> Self {
+        let env_vars = kind
+            .token_env_vars()
+            .iter()
+            .chain(std::iter::once(&crate::config::TOKEN_OVERRIDE_ENV))
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        Self::MissingCredential {
+            provider: kind.as_str(),
+            what: "API token",
+            hint: format!(
+                "set {env_vars}, add `token:` to the provider in .tudu.yaml, or run `tudu auth set <provider>`"
+            ),
+        }
     }
 }
 
@@ -435,6 +468,10 @@ mod tests {
         assert_eq!(
             ProviderError::Unauthorized.to_string(),
             "unauthorized; check the API token for this provider"
+        );
+        assert_eq!(
+            ProviderError::missing_token(crate::config::ProviderKind::Github).to_string(),
+            "no API token for github; set `GITHUB_TOKEN` or `TUDU_AUTH_TOKEN`, add `token:` to the provider in .tudu.yaml, or run `tudu auth set <provider>`"
         );
         assert_eq!(
             ProviderError::RateLimited {

@@ -14,10 +14,12 @@ use support::TempTree;
 // `tudu link`
 // ===========================================================================
 
-/// Runs `tudu link` with the given arguments.
+/// Runs `tudu link` with the given arguments from an empty directory, so no
+/// `.tudu.yaml` is picked up.
 fn tudu_link(args: &[&str]) -> (String, String, bool) {
+    let cwd = TempTree::new("link-cwd");
     let mut command = Command::cargo_bin("tudu").expect("the binary is built");
-    command.arg("link");
+    command.current_dir(cwd.path()).arg("link");
     for arg in args {
         command.arg(arg);
     }
@@ -54,6 +56,71 @@ fn link_inserts_tracked_todo_at_location() {
     assert_eq!(
         after,
         "fn main() {}\n// TODO(TASK-321): Refactor allocator\nfn helper() {}\n"
+    );
+}
+
+/// With providers configured, link refuses a reference no provider owns and
+/// leaves the file untouched.
+#[test]
+fn link_rejects_a_reference_no_configured_provider_owns() {
+    let tree = TempTree::new("link-unroutable");
+    tree.write(
+        ".tudu.yaml",
+        "notion:\n  databases:\n    tasks:\n      database_id: db\n      prefix: TASK\n",
+    );
+    tree.write("lib.rs", "fn main() {}\n");
+
+    let (_stdout, stderr, success) = tudu_link(&[
+        "--basepath",
+        tree.path().to_str().unwrap(),
+        "--id",
+        "TAKS-1",
+        "--file",
+        tree.join("lib.rs").to_str().unwrap(),
+        "--line",
+        "1",
+        "--",
+        "typo",
+    ]);
+
+    assert!(!success);
+    assert!(
+        stderr.contains("no configured provider uses the 'TAKS' prefix for 'TAKS-1'"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("lib.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+}
+
+/// With providers configured, link accepts a reference a provider owns.
+#[test]
+fn link_accepts_a_reference_a_configured_provider_owns() {
+    let tree = TempTree::new("link-routable");
+    tree.write(
+        ".tudu.yaml",
+        "notion:\n  databases:\n    tasks:\n      database_id: db\n      prefix: TASK\n",
+    );
+    tree.write("lib.rs", "fn main() {}\n");
+
+    let (_stdout, stderr, success) = tudu_link(&[
+        "--config",
+        tree.join(".tudu.yaml").to_str().unwrap(),
+        "--id",
+        "TASK-1",
+        "--file",
+        tree.join("lib.rs").to_str().unwrap(),
+        "--line",
+        "1",
+        "--",
+        "routed",
+    ]);
+
+    assert!(success, "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(tree.join("lib.rs")).unwrap(),
+        "// TODO(TASK-1): routed\nfn main() {}\n"
     );
 }
 

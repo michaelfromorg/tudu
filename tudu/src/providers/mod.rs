@@ -15,6 +15,7 @@
 
 pub mod github;
 pub mod gitlab;
+mod http;
 pub mod jira;
 pub mod linear;
 pub mod mock;
@@ -93,6 +94,10 @@ pub trait IssueProvider: Send + Sync {
     ///
     /// Returns the issue in its final (closed) state.
     async fn close(&self, id: &str, reason: CloseReason) -> Result<Issue, ProviderError>;
+
+    /// Posts `body` (Markdown, or plain text where the tracker has no
+    /// Markdown) as a comment on the issue identified by `id`.
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError>;
 
     /// Parses `s` into a provider-specific issue identifier, when `s` is a
     /// reference this provider owns.

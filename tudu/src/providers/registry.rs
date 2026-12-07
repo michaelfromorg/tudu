@@ -9,8 +9,10 @@
 //! - **Shorthand references** (`TASK-123`, `BUG-456`) go to the provider whose
 //!   configured prefix matches the part before the dash. Notion databases are
 //!   the primary source of these prefixes.
-//! - **Hash shorthand** (`#1234`) and bare project-local references fall back
-//!   to the configured `issue_tracker` or the first GitHub/GitLab provider.
+//! - **Hash shorthand** (`#1234`) goes to the provider kind set with
+//!   [`ProviderRegistry::with_hash_shorthand_kind`] (derived from
+//!   `issue_tracker` or the origin host), or else the first GitHub/GitLab
+//!   provider.
 //!
 //! The registry is built from a [`crate::config::Config`], but tests can also
 //! assemble one from a list of [`ProviderEntry`] values to inject
@@ -125,6 +127,7 @@ impl PartialEq for Route {
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
     entries: Vec<ProviderEntry>,
+    hash_shorthand_kind: Option<ProviderKind>,
 }
 
 impl ProviderRegistry {
@@ -135,7 +138,17 @@ impl ProviderRegistry {
 
     /// Builds a registry from an explicit list of entries (for tests).
     pub fn from_entries(entries: Vec<ProviderEntry>) -> Self {
-        Self { entries }
+        Self {
+            entries,
+            hash_shorthand_kind: None,
+        }
+    }
+
+    /// Sets which provider kind owns `#1234` shorthand references. `None`
+    /// keeps the default: the first GitHub or GitLab provider.
+    pub fn with_hash_shorthand_kind(mut self, kind: Option<ProviderKind>) -> Self {
+        self.hash_shorthand_kind = kind;
+        self
     }
 
     /// Adds an entry to the registry.
@@ -222,8 +235,12 @@ impl ProviderRegistry {
     }
 
     fn route_hash_shorthand(&self) -> Route {
-        // Prefer the configured issue_tracker when it points at a GitHub/GitLab
-        // provider; otherwise fall back to the first GitHub or GitLab entry.
+        if let Some(kind) = self.hash_shorthand_kind {
+            return match self.of_kind(kind) {
+                Some(entry) => Route::Hit(entry.clone()),
+                None => Route::MissingProvider(kind),
+            };
+        }
         if let Some(entry) = self
             .entries
             .iter()
@@ -323,7 +340,7 @@ pub fn mock_registry_from_config(config: &Config) -> ProviderRegistry {
         }
         entries.push(entry);
     }
-    ProviderRegistry::from_entries(entries)
+    ProviderRegistry::from_entries(entries).with_hash_shorthand_kind(config.hash_shorthand_kind())
 }
 
 /// Maps a configured [`IssueTracker`] to its [`ProviderKind`].
@@ -445,6 +462,29 @@ mod tests {
     fn hash_shorthand_with_no_github_or_gitlab_is_unroutable() {
         let registry = registry(&[mock_entry("notion", ProviderKind::Notion, &["TASK"])]);
         assert!(matches!(registry.route("#1234"), Route::Unroutable));
+    }
+
+    #[test]
+    fn hash_shorthand_prefers_the_configured_kind() {
+        let entries = vec![
+            mock_entry("gh", ProviderKind::Github, &[]),
+            mock_entry("gl", ProviderKind::Gitlab, &[]),
+        ];
+        let registry = registry(&entries).with_hash_shorthand_kind(Some(ProviderKind::Gitlab));
+        assert!(matches!(
+            registry.route("#77"),
+            Route::Hit(entry) if entry.name == "gl"
+        ));
+    }
+
+    #[test]
+    fn hash_shorthand_for_an_unconfigured_preferred_kind_is_missing() {
+        let registry = registry(&[mock_entry("notion", ProviderKind::Notion, &["TASK"])])
+            .with_hash_shorthand_kind(Some(ProviderKind::Github));
+        assert!(matches!(
+            registry.route("#1234"),
+            Route::MissingProvider(ProviderKind::Github)
+        ));
     }
 
     #[test]

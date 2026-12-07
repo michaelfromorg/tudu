@@ -11,12 +11,10 @@
 //! unknown future version is rejected with an actionable error, and an older
 //! supported version is migrated forward.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use xxhash_rust::xxh64;
 
 use crate::anchor::Anchor;
 use crate::error::{Result, TuduError};
@@ -24,8 +22,10 @@ use crate::error::{Result, TuduError};
 /// The state schema version this build writes and understands.
 pub const STATE_VERSION: u32 = 1;
 
-/// The on-disk state file: a versioned list of per-TODO entries plus the
-/// per-file content hashes that drive incremental scanning.
+/// The on-disk state file: a versioned list of per-TODO entries.
+///
+/// State written by older builds may carry a `file_hashes` map; it was never
+/// read and is dropped on the next write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateFile {
     /// Schema version. [`STATE_VERSION`] is current; older supported versions
@@ -34,9 +34,6 @@ pub struct StateFile {
     /// Per-TODO mappings (file, line, ref, anchor, provider metadata).
     #[serde(default)]
     pub todos: Vec<TodoEntry>,
-    /// `file path -> content hash` for incremental scanning.
-    #[serde(default)]
-    pub file_hashes: BTreeMap<String, String>,
 }
 
 impl Default for StateFile {
@@ -51,7 +48,6 @@ impl StateFile {
         Self {
             version: STATE_VERSION,
             todos: Vec::new(),
-            file_hashes: BTreeMap::new(),
         }
     }
 
@@ -142,17 +138,23 @@ impl StateFile {
         Some(self.todos.remove(position))
     }
 
-    /// Records the current content hash for `file`, used for incremental
-    /// scanning on the next run.
-    pub fn record_file_hash(&mut self, file: &str, content: &str) {
-        self.file_hashes
-            .insert(file.to_string(), file_content_hash(content));
-    }
-
-    /// Whether `file`'s stored content hash matches `content`, i.e. the file
-    /// is unchanged since the last run and may be skipped.
-    pub fn file_is_unchanged(&self, file: &str, content: &str) -> bool {
-        self.file_hashes.get(file) == Some(&file_content_hash(content))
+    /// Drops entries left behind by TODOs that moved to another file.
+    ///
+    /// `live` lists the `(file, ref)` pairs present in the current scan. An
+    /// entry whose ref is live somewhere, but not in its own file, is stale:
+    /// the TODO moved and a fresh entry tracks it at its new path. Entries
+    /// whose ref is not live at all are kept; they describe removed TODOs the
+    /// reconciler still has to handle.
+    pub fn prune_moved(&mut self, live: &[(String, String)]) {
+        self.todos.retain(|entry| {
+            let ref_is_live = live
+                .iter()
+                .any(|(_, reference)| *reference == entry.reference);
+            !ref_is_live
+                || live
+                    .iter()
+                    .any(|(file, reference)| *file == entry.file && *reference == entry.reference)
+        });
     }
 }
 
@@ -182,6 +184,10 @@ pub struct TodoEntry {
     /// Last observed issue title, for conflict detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_issue_title: Option<String>,
+    /// The TODO's own `close_on_delete` attribute, kept so the choice still
+    /// applies once the comment is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_on_delete: Option<bool>,
 }
 
 /// The persisted form of an [`Anchor`].
@@ -230,49 +236,6 @@ fn tmp_path_for(path: &Path) -> PathBuf {
     tmp
 }
 
-/// Computes a content hash for a file, used for incremental scanning.
-///
-/// The hash is over the file content with `\r\n` normalized to `\n`, so a
-/// line-ending-only change does not trigger a rescan.
-pub fn file_content_hash(content: &str) -> String {
-    let normalized = content.replace("\r\n", "\n");
-    format!("{:016x}", xxh64::xxh64(normalized.as_bytes(), 0))
-}
-
-/// An incremental scan plan: which files must be rescanned and which may be
-/// skipped because their content hash matches the stored state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IncrementalPlan {
-    /// Files whose stored hash differs (or which are new) — rescan these.
-    pub rescan: Vec<PathBuf>,
-    /// Files whose stored hash matches — skip these.
-    pub skipped: Vec<PathBuf>,
-}
-
-/// Plans an incremental scan from the discovered files and the stored hashes.
-///
-/// `discovered` is `(path, content)` for every file the walker would scan.
-/// A file is skipped when its stored hash equals its current hash; otherwise
-/// it is rescanned. Files present in state but absent from `discovered` are
-/// deleted and are handled by the reconciler, not this planner.
-pub fn plan_incremental(
-    discovered: &[(PathBuf, String)],
-    stored_hashes: &BTreeMap<String, String>,
-) -> IncrementalPlan {
-    let mut rescan = Vec::new();
-    let mut skipped = Vec::new();
-    for (path, content) in discovered {
-        let key = path.display().to_string();
-        let current = file_content_hash(content);
-        if stored_hashes.get(&key) == Some(&current) {
-            skipped.push(path.clone());
-        } else {
-            rescan.push(path.clone());
-        }
-    }
-    IncrementalPlan { rescan, skipped }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +281,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("x".to_string()),
             last_issue_title: Some("x".to_string()),
+            close_on_delete: None,
         });
 
         let dir = tempdir();
@@ -352,6 +316,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
 
         let dir = tempdir();
@@ -370,49 +335,20 @@ mod tests {
         assert_eq!(entry.last_seen, "2025-08-18T00:00:00Z");
     }
 
-    /// VAL-SYNC-052: unchanged files are skipped by the incremental planner.
+    /// State written by builds that recorded per-file hashes still loads.
     #[test]
-    fn incremental_scan_skips_unchanged_files() {
-        let content = "a\nb\n// TODO: x\nc\nd\n";
-        let hash = file_content_hash(content);
-        let mut stored = BTreeMap::new();
-        stored.insert("src/lib.rs".to_string(), hash);
+    fn state_with_legacy_file_hashes_loads() {
+        let dir = tempdir();
+        let path = dir.join("state.json");
+        fs::write(
+            &path,
+            r#"{"version": 1, "todos": [], "file_hashes": {"src/lib.rs": "00ff"}}"#,
+        )
+        .expect("write");
 
-        let discovered = vec![(PathBuf::from("src/lib.rs"), content.to_string())];
-        let plan = plan_incremental(&discovered, &stored);
-        assert!(plan.rescan.is_empty());
-        assert_eq!(plan.skipped, vec![PathBuf::from("src/lib.rs")]);
-    }
+        let loaded = StateFile::load(&path).expect("loads").expect("present");
 
-    /// VAL-SYNC-053: a changed file triggers a rescan of only that file.
-    #[test]
-    fn changed_file_triggers_rescan() {
-        let a = "a\nb\n// TODO: x\nc\nd\n";
-        let b = "a\nb\n// TODO: y\nc\nd\n";
-        let mut stored = BTreeMap::new();
-        stored.insert("src/a.rs".to_string(), file_content_hash(a));
-        stored.insert("src/b.rs".to_string(), file_content_hash(b));
-
-        // Only b.rs changed.
-        let b_changed = "a\nb\n// TODO: CHANGED\nc\nd\n";
-        let discovered = vec![
-            (PathBuf::from("src/a.rs"), a.to_string()),
-            (PathBuf::from("src/b.rs"), b_changed.to_string()),
-        ];
-        let plan = plan_incremental(&discovered, &stored);
-        assert_eq!(plan.rescan, vec![PathBuf::from("src/b.rs")]);
-        assert_eq!(plan.skipped, vec![PathBuf::from("src/a.rs")]);
-    }
-
-    /// VAL-SYNC-052: a line-ending-only change does not trigger a rescan.
-    #[test]
-    fn line_ending_only_change_is_unchanged() {
-        let lf = "a\nb\n// TODO: x\nc\nd\n";
-        let crlf = "a\r\nb\r\n// TODO: x\r\nc\r\nd\r\n";
-        let mut stored = BTreeMap::new();
-        stored.insert("src/lib.rs".to_string(), file_content_hash(lf));
-        let plan = plan_incremental(&[(PathBuf::from("src/lib.rs"), crlf.to_string())], &stored);
-        assert!(plan.rescan.is_empty(), "{plan:?}");
+        assert_eq!(loaded, StateFile::new());
     }
 
     /// VAL-SYNC-054: an unknown future version is rejected.
@@ -447,7 +383,7 @@ mod tests {
     fn older_version_migrates_forward() {
         let dir = tempdir();
         let path = dir.join("state.json");
-        // A version-0 state: no file_hashes, a single TODO entry.
+        // A version-0 state with a single TODO entry.
         let legacy = r#"{
             "version": 0,
             "todos": [
@@ -466,8 +402,6 @@ mod tests {
         assert_eq!(loaded.version, STATE_VERSION);
         assert_eq!(loaded.todos.len(), 1);
         assert_eq!(loaded.todos[0].reference, "TASK-1");
-        // file_hashes defaulted to empty.
-        assert!(loaded.file_hashes.is_empty());
     }
 
     /// VAL-SYNC-055: a state missing the version field is rejected with an
@@ -503,6 +437,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         let dir = tempdir();
         let path = dir.join(".tudu/state.json");
@@ -547,6 +482,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         let dir = tempdir();
         let path = dir.join(".tudu/state.json");
@@ -604,6 +540,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         first.save(&path).expect("first save");
 
@@ -629,6 +566,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("old text".to_string()),
             last_issue_title: Some("old title".to_string()),
+            close_on_delete: None,
         });
         let dir = tempdir();
         let path = dir.join(".tudu/state.json");
@@ -678,6 +616,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         let dir = tempdir();
         let path = dir.join(".tudu/state.json");
@@ -716,6 +655,7 @@ mod tests {
             last_seen: "t1".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         state.upsert(TodoEntry {
             file: "a.rs".to_string(),
@@ -727,6 +667,7 @@ mod tests {
             last_seen: "t2".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         assert_eq!(state.todos.len(), 1);
         assert_eq!(state.todos[0].line, 9);
@@ -734,13 +675,43 @@ mod tests {
     }
 
     #[test]
-    fn record_and_check_file_hash() {
+    fn prune_moved_drops_entry_for_a_ref_now_in_another_file() {
         let mut state = StateFile::new();
-        let content = "a\nb\nc\n";
-        state.record_file_hash("a.rs", content);
-        assert!(state.file_is_unchanged("a.rs", content));
-        assert!(!state.file_is_unchanged("a.rs", "a\nb\nCHANGED\n"));
-        assert!(!state.file_is_unchanged("other.rs", content));
+        state.upsert(entry("old.rs", "TASK-1"));
+        state.upsert(entry("new.rs", "TASK-1"));
+
+        state.prune_moved(&[("new.rs".to_string(), "TASK-1".to_string())]);
+
+        let files: Vec<&str> = state.todos.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(files, vec!["new.rs"]);
+    }
+
+    #[test]
+    fn prune_moved_keeps_entries_for_removed_refs() {
+        let mut state = StateFile::new();
+        state.upsert(entry("lib.rs", "TASK-2"));
+
+        state.prune_moved(&[("lib.rs".to_string(), "TASK-1".to_string())]);
+
+        assert_eq!(state.todos.len(), 1);
+    }
+
+    fn entry(file: &str, reference: &str) -> TodoEntry {
+        TodoEntry {
+            file: file.to_string(),
+            line: 1,
+            reference: reference.to_string(),
+            anchor: AnchorEntry {
+                context_hash: "0".to_string(),
+                window: [0, 0],
+            },
+            etag: None,
+            last_modified: None,
+            last_seen: "2026-01-01T00:00:00Z".to_string(),
+            last_todo_text: None,
+            last_issue_title: None,
+            close_on_delete: None,
+        }
     }
 
     /// A unique temp dir for a test, so parallel tests never share a path.

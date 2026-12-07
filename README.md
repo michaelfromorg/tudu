@@ -14,7 +14,9 @@ code, updating tracker state, and producing safe, reviewable patches.
 - **50+ languages.** The language registry covers `//`, `#`, `--`, `;`, `%`,
   `(* *)`, `{- -}`, `""" """`, `<!-- -->`, `=begin/=end`, and more.
 - **Stable anchors.** Each TODO is anchored by an xxhash of its surrounding
-  context, so it survives line shifts and renames across runs.
+  context. When a tracked reference disappears, the anchor tells a removed
+  TODO (which may close the issue) from one whose reference was edited or
+  broken in place (which only warns), even across file renames.
 - **No surprises.** Legacy `TODO TASK-123:` and plain `TODO:` comments are
   recognized but never rewritten unless you ask.
 
@@ -50,7 +52,8 @@ cd tudu/tudu
 cargo install --path .
 ```
 
-`tudu` is a single static binary. Put it on your `PATH` and you're done.
+`tudu` is a single self-contained binary (TLS via rustls, so no system OpenSSL
+is needed). Put it on your `PATH` and you're done.
 
 Run from the checkout without installing:
 
@@ -114,11 +117,18 @@ Attributes are comma-separated inside the parentheses.
 | `labels` | comma list | `labels=perf,cleanup` |
 | `assignee` | text | `assignee=@alice` |
 | `due` | date (YYYY-MM-DD) | `due=2025-09-01` |
-| `close_on_delete` | flag or `true`/`false` | `close_on_delete=true` |
+| `close_on_delete` | flag or `true`/`false`; beats the run-wide policy | `close_on_delete=true` |
 | `status` | text (quoted ok) | `status="In Progress"` |
-| `section` | text (quoted ok) | `section="parser"` |
+| `section` | text (quoted ok); added to the issue description | `section="parser"` |
 | `db` | Notion database alias | `db=tasks` |
-| `prop.<Name>` | provider property override | `prop.priority=high` |
+| `prop.<Name>` | Notion property or Jira field override | `prop.priority=high` |
+
+`scan` reports a `due` that is not a real date, or a `close_on_delete` other
+than `true`/`false`, as a malformed TODO.
+
+Issues filed on GitHub, GitLab, Jira, and Linear get a description linking
+back to the TODO's `path:line` (a web link when `origin` is known); Notion
+records it in `location_property`.
 
 Quoted values may contain commas and spaces: `section="a,b,c"` is a single text
 value, not a list.
@@ -157,7 +167,7 @@ value, not a list.
 validating them. A commented example lives at [`tudu/.tudu.yaml`](tudu/.tudu.yaml).
 
 ```yaml
-origin: github.com/org/repo
+origin: github.com/org/repo # optional: derived from the `origin` git remote
 issue_tracker: notion       # notion | github | gitlab | jira | linear
 mode: validate              # validate | sync
 
@@ -192,13 +202,21 @@ sync:
   anchor_context_lines: 3
 
 auth:
-  type: apitoken
+  type: apitoken               # apitoken | none
   tokens_cache: ~/.tudu/authtokens.yaml
 
 output:
   format: standard             # standard | json
   verbose: false
 ```
+
+### Origin and `#1234` shorthand
+
+`origin` (`host/path`) is read from `.tudu.yaml`, or derived from the
+repository's `origin` git remote when omitted. It fills in GitHub `owner`/`repo`
+and GitLab `project` when those are left out, and decides where `#1234`
+shorthand goes: `issue_tracker: github|gitlab` wins, otherwise a `github.*` or
+`gitlab.*` origin host picks the provider.
 
 ### Tokens
 
@@ -207,16 +225,31 @@ Tokens are resolved in this order for each provider:
 1. The `token:` field in `.tudu.yaml` (avoid committing secrets).
 2. Provider-specific environment variables (recommended).
 3. `TUDU_AUTH_TOKEN` (a single override for CI).
+4. The token cache at `auth.tokens_cache` (default `~/.tudu/authtokens.yaml`),
+   keyed by the provider's name in `.tudu.yaml`.
+
+`auth.type: none` sends no credentials at all, even if a token is set, so
+`scan` can validate references against public GitHub or GitLab projects
+(GitHub allows 60 unauthenticated requests an hour). Notion, Jira and Linear
+have no anonymous access and are rejected with this setting.
 
 | Provider | Environment variable(s) |
 | --- | --- |
 | Notion | `NOTION_TOKEN` |
 | GitHub | `GITHUB_TOKEN` |
 | GitLab | `GITLAB_TOKEN` |
-| Jira | `JIRA_API_TOKEN` (+ `JIRA_EMAIL`, `JIRA_SERVER`) |
+| Jira | `JIRA_TOKEN` or `JIRA_API_TOKEN` (+ `JIRA_EMAIL` when `email:` is unset) |
 | Linear | `LINEAR_API_KEY` |
 
-The token cache at `~/.tudu/authtokens.yaml` is created with `0600` permissions.
+Store a token in the cache once instead of exporting it in every shell:
+
+```sh
+printenv NOTION_TOKEN | tudu auth set notion
+tudu auth remove notion
+```
+
+The cache file is written owner-only (`0600`, in a `0700` directory on first
+creation).
 
 ### Ignore files
 
@@ -269,8 +302,8 @@ providers:
 providers:
   github:
     type: github
-    owner: org
-    repo: repo
+    owner: org    # optional: defaults to the owner in `origin`
+    repo: repo    # optional: defaults to the repo in `origin`
 ```
 
 Reference forms: `gh:org/repo#1234`, `#1234` (via `origin`).
@@ -281,7 +314,7 @@ Reference forms: `gh:org/repo#1234`, `#1234` (via `origin`).
 providers:
   gitlab:
     type: gitlab
-    project: group/proj   # numeric ID or "group/project"
+    project: group/proj   # numeric ID or "group/project"; defaults to `origin`
 ```
 
 Reference forms: `gl:group/proj#77`, `#77` (via `origin`).
@@ -316,16 +349,18 @@ Reference forms: `lin:LIN-123`, `LIN-123` (shorthand via `issue_tracker: linear`
 
 ```
 tudu scan [PATH] [--format json|standard] [--verbose] [--config FILE] [--basepath DIR]
-tudu sync [PATH] [--dry-run] [--apply] [--update-from SOURCE] [--close-on-todo-delete POLICY] [flags]
+tudu sync [PATH] [--dry-run] [--apply] [--update-from SOURCE] [--close-on-todo-delete POLICY]
+          [--yes] [--create-on-missing[=BOOL]] [--bidir-default[=BOOL]] [flags]
 tudu file [PATH] [--db NAME] [--interactive] [--apply] [flags]
-tudu link --id REF --file PATH --line N -- "comment text"
+tudu link --id REF --file PATH --line N [--config FILE] [--basepath DIR] -- "comment text"
 tudu status [PATH] [--since DATE] [flags]
+tudu auth set|remove PROVIDER [--config FILE] [--basepath DIR]
 ```
 
 Common flags (available on most subcommands): `--config FILE`,
 `--basepath DIR`, `--format json|standard`, `--verbose`. Availability is
-noted per command below; for example `--format` applies to `scan`, `sync`,
-`file`, and `status`, while `--verbose` is offered by `scan` and `sync`.
+noted per command below; `--format` and `--verbose` apply to `scan`, `sync`,
+`file`, and `status`.
 
 ### `tudu scan`
 
@@ -349,7 +384,16 @@ place and posts tracker updates.
 tudu sync --dry-run
 tudu sync --apply
 tudu sync --update-from comment --close-on-todo-delete always
+tudu sync --apply --create-on-missing --bidir-default
 ```
+
+When sync closes an issue because its TODO was removed, it also comments on
+the issue with the TODO's last location and the current commit, so the close
+is explained in the tracker.
+
+With `close_on_todo_delete: ask`, `--apply` asks before closing each issue
+whose TODO was removed when run in a terminal; `--yes` approves them all. In
+CI (no terminal) the closes are reported as pending decisions and skipped.
 
 ### `tudu file`
 
@@ -369,6 +413,11 @@ Add or update a tracked TODO at a specific file/line location.
 ```sh
 tudu link --id TASK-321 --file src/lib.rs --line 120 -- "Refactor allocator"
 ```
+
+When `.tudu.yaml` (from `--config`, or `--basepath`/the current directory)
+configures providers, the reference must route to one of them, so a typo
+fails before the file is touched. `link` writes in place: you named the exact
+location.
 
 ### `tudu status`
 
@@ -465,12 +514,16 @@ tudu:validate:
 ## Performance
 
 The scanner walks files in parallel with the `ignore` crate and reads each file
-once. Targets from the PRD, verified by `tests/benchmarks.rs`:
+once. Tracker lookups dominate a run's time, so in `mode: sync` scan remembers
+each open issue's `ETag` in `.tudu/state.json` and revalidates it with a
+conditional request next time; GitHub answers `304 Not Modified` without
+spending API rate limit. Targets from the PRD, verified by
+`tests/benchmarks.rs`:
 
 | Scenario | Target | Measured |
 | --- | --- | --- |
 | Cold scan, ~100k LOC | < 60s | well under 1s on commodity hardware |
-| Repeated/incremental scan | < 10s | well under 1s |
+| Repeated scan | < 10s | well under 1s |
 
 Run the benchmarks yourself:
 

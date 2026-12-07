@@ -34,6 +34,13 @@ pub enum MockCall {
         /// The close reason supplied.
         reason: CloseReason,
     },
+    /// `comment(id, body)`.
+    Comment {
+        /// The issue identifier the call targeted.
+        id: String,
+        /// The comment text.
+        body: String,
+    },
 }
 
 /// A configurable in-memory provider for tests.
@@ -244,6 +251,24 @@ impl IssueProvider for MockProvider {
             CloseReason::NotPlanned | CloseReason::Duplicate => IssueState::Canceled,
         };
         Ok(issue.clone())
+    }
+
+    async fn comment(&self, id: &str, body: &str) -> Result<(), ProviderError> {
+        self.record(MockCall::Comment {
+            id: id.to_string(),
+            body: body.to_string(),
+        });
+        self.check_auth()?;
+        if self
+            .issues
+            .lock()
+            .expect("issues mutex poisoned")
+            .contains_key(id)
+        {
+            Ok(())
+        } else {
+            Err(ProviderError::NotFound(id.to_string()))
+        }
     }
 
     fn parse_ref(&self, s: &str) -> Option<String> {

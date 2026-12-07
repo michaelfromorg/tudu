@@ -16,6 +16,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod link;
+pub mod origin;
 pub mod output;
 pub mod parser;
 pub mod providers;
@@ -36,4 +37,4 @@ pub use providers::{
     JiraProvider, LinearProvider, MockProvider, NewIssue, NotionProvider, ProviderEntry,
     ProviderError, ProviderRegistry, Route, TokenCache,
 };
-pub use state::{AnchorEntry, IncrementalPlan, STATE_VERSION, StateFile, TodoEntry};
+pub use state::{AnchorEntry, STATE_VERSION, StateFile, TodoEntry};
