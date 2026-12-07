@@ -825,7 +825,14 @@ async fn reconcile_removed(
         message: format!("TODO for {reference} was removed while the issue is open"),
     });
 
-    match policy.close_on_todo_delete {
+    // The TODO's own close_on_delete attribute, recorded in state, beats the
+    // run-wide policy.
+    let close_policy = match entry.close_on_delete {
+        Some(true) => CloseOnTodoDelete::Always,
+        Some(false) => CloseOnTodoDelete::Never,
+        None => policy.close_on_todo_delete,
+    };
+    match close_policy {
         // VAL-SYNC-022: always close.
         CloseOnTodoDelete::Always => plan.actions.push(Action::Close {
             reference: reference.to_string(),
@@ -855,6 +862,16 @@ async fn reconcile_removed(
                 provider: provider_entry.name.clone(),
             }),
         },
+    }
+}
+
+/// The TODO's own `close_on_delete` choice: `Some(true)` for the bare flag or
+/// `=true`, `Some(false)` for `=false`, `None` when unset or unparseable.
+pub(crate) fn close_on_delete_attribute(todo: &TodoItem) -> Option<bool> {
+    match todo.attributes.as_ref()?.get("close_on_delete")? {
+        TodoAttributeValue::Flag(flag) => Some(*flag),
+        TodoAttributeValue::Text(text) => text.parse().ok(),
+        TodoAttributeValue::List(_) => None,
     }
 }
 
@@ -908,22 +925,43 @@ pub(crate) fn new_issue_for(
         .map(str::to_string)
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| todo_human_text(todo));
+    // The title is only the comment text, which says nothing about where the
+    // TODO lives; without the location a filed issue cannot be traced back to
+    // the code it came from.
+    let source = IssueSource::new(&todo.file_path, todo.line_number, origin);
     let mut new = NewIssue {
         title,
-        description: None,
+        description: Some(issue_description(&source, todo)),
         labels: Vec::new(),
         assignee: None,
         due: None,
         properties: BTreeMap::new(),
-        // The title is only the comment text, which says nothing about where
-        // the TODO lives; without the location a filed issue cannot be traced
-        // back to the code it came from.
-        source: Some(IssueSource::new(&todo.file_path, todo.line_number, origin)),
+        source: Some(source),
     };
     fill_from_attributes(todo, &mut |key, value| {
         apply_attribute_to_new_issue(&mut new, key, value)
     })?;
     Ok(new)
+}
+
+/// The body of a filed issue: where the TODO lives and, when given, its
+/// `section`. Providers with a description field (GitHub, GitLab, Jira,
+/// Linear) carry this back-link; Notion records the location in its own
+/// `location_property` instead.
+fn issue_description(source: &IssueSource, todo: &TodoItem) -> String {
+    let location = match &source.url {
+        Some(url) => format!("[`{}`]({url})", source.label()),
+        None => format!("`{}`", source.label()),
+    };
+    let mut description = format!("Filed by tudu from {location}.");
+    if let Some(TodoAttributeValue::Text(section)) = todo
+        .attributes
+        .as_ref()
+        .and_then(|attrs| attrs.get("section"))
+    {
+        description.push_str(&format!("\n\nSection: {section}"));
+    }
+    description
 }
 
 /// Builds an [`IssuePatch`] from a TODO's attributes, optionally setting the
@@ -1089,6 +1127,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: last_todo.map(str::to_string),
             last_issue_title: last_issue.map(str::to_string),
+            close_on_delete: None,
         });
         state
     }
@@ -1391,6 +1430,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("fix".to_string()),
             last_issue_title: Some("fix".to_string()),
+            close_on_delete: None,
         });
         state
     }
@@ -1550,6 +1590,104 @@ mod tests {
                 .any(|a| matches!(a, Action::Close { reference, .. } if reference == "TASK-1")),
             "{:?}",
             plan.actions
+        );
+    }
+
+    #[tokio::test]
+    async fn per_comment_close_on_delete_true_overrides_never_policy() {
+        let mut state = state_with("TASK-1", Some("fix"), Some("fix"));
+        state.todos[0].close_on_delete = Some(true);
+        let mut p = policy();
+        p.close_on_todo_delete = CloseOnTodoDelete::Never;
+
+        let plan = reconcile(
+            &[],
+            &task_1_open(),
+            &state,
+            &BTreeMap::new(),
+            &p,
+            Approval::NonInteractive,
+            None,
+        )
+        .await;
+
+        assert!(
+            plan.actions
+                .iter()
+                .any(|a| matches!(a, Action::Close { reference, .. } if reference == "TASK-1")),
+            "{:?}",
+            plan.actions
+        );
+    }
+
+    #[tokio::test]
+    async fn per_comment_close_on_delete_false_overrides_always_policy() {
+        let mut state = state_with("TASK-1", Some("fix"), Some("fix"));
+        state.todos[0].close_on_delete = Some(false);
+
+        let plan = reconcile(
+            &[],
+            &task_1_open(),
+            &state,
+            &BTreeMap::new(),
+            &close_always(),
+            Approval::NonInteractive,
+            None,
+        )
+        .await;
+
+        assert!(
+            !plan
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Close { .. })),
+            "{:?}",
+            plan.actions
+        );
+    }
+
+    #[test]
+    fn close_on_delete_attribute_reads_flag_and_explicit_values() {
+        let flag = todo_at("a.rs", 1, "// TODO(TASK-1, close_on_delete): x");
+        let explicit_false = todo_at("a.rs", 1, "// TODO(TASK-1, close_on_delete=false): x");
+        let unset = todo_at("a.rs", 1, "// TODO(TASK-1): x");
+        assert_eq!(
+            (
+                close_on_delete_attribute(&flag),
+                close_on_delete_attribute(&explicit_false),
+                close_on_delete_attribute(&unset)
+            ),
+            (Some(true), Some(false), None)
+        );
+    }
+
+    #[test]
+    fn filed_issue_description_links_the_source_and_names_the_section() {
+        let todo = todo_at(
+            "./src/parser.rs",
+            42,
+            "// TODO(new, section=\"tokenizer\"): stream it",
+        );
+
+        let new = new_issue_for(&todo, None, Some("github.com/acme/app")).unwrap();
+
+        assert_eq!(
+            new.description.as_deref(),
+            Some(
+                "Filed by tudu from [`src/parser.rs:42`](https://github.com/acme/app/blob/HEAD/src/parser.rs#L42).\n\nSection: tokenizer"
+            )
+        );
+    }
+
+    #[test]
+    fn filed_issue_description_without_origin_names_the_location() {
+        let todo = todo_at("src/parser.rs", 7, "// TODO(new): stream it");
+
+        let new = new_issue_for(&todo, None, None).unwrap();
+
+        assert_eq!(
+            new.description.as_deref(),
+            Some("Filed by tudu from `src/parser.rs:7`.")
         );
     }
 
@@ -1796,6 +1934,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("old".to_string()),
             last_issue_title: Some("old".to_string()),
+            close_on_delete: None,
         });
         let mut p = policy();
         p.update_from = UpdateFrom::Issue;
@@ -1839,6 +1978,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("old".to_string()),
             last_issue_title: Some("old".to_string()),
+            close_on_delete: None,
         });
         let mut p = policy();
         p.update_from = UpdateFrom::Issue;

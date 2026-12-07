@@ -2389,3 +2389,38 @@ async fn one_way_default_blocks_issue_to_comment_rewrites() {
 
     assert!(!stdout.contains("rewrite:"), "{stdout}");
 }
+
+/// A TODO's own `close_on_delete` is remembered in state, so deleting the
+/// comment closes its issue even when the run-wide policy is `never`.
+#[tokio::test]
+async fn per_comment_close_on_delete_survives_the_comment() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(60, "TASK", "In Progress", "open work")).await;
+    mount_tasks_patch(
+        &server,
+        "page-TASK-60",
+        notion_page(60, "TASK", "Done", "open work"),
+    )
+    .await;
+    let tree = TempTree::new("per-comment-close");
+    write_notion_config(&tree, &server);
+    tree.write(
+        "lib.rs",
+        "fn a() {}\n// TODO(TASK-60, close_on_delete): open work\nfn b() {}\n",
+    );
+    let (_stdout, stderr, ok) = tudu_sync_apply(&tree);
+    assert!(ok, "first sync records state: {stderr}");
+    tree.write("lib.rs", "fn a() {}\nfn b() {}\n");
+
+    let (stdout, _stderr, _ok) = run(
+        &tree,
+        &["sync", "--apply", "--close-on-todo-delete", "never"],
+        Some(&tree),
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().any(|r| r.method == "PATCH"),
+        "TASK-60 closed: {requests:?}\nstdout: {stdout}"
+    );
+}

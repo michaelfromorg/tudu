@@ -488,6 +488,7 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
                     last_seen: chrono::Utc::now().to_rfc3339(),
                     last_todo_text: Some(todo.comment_text.clone()),
                     last_issue_title: None,
+                    close_on_delete: crate::reconciler::close_on_delete_attribute(todo),
                 });
             }
         }

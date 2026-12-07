@@ -142,6 +142,8 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
                                 input.contents,
                                 Some(new_issue.title.as_str()),
                                 Some(&issue.title),
+                                todo_at(input.todos, target)
+                                    .and_then(reconciler::close_on_delete_attribute),
                             );
                         }
                         Err(error) => errors.push(format!("create for {provider} failed: {error}")),
@@ -173,6 +175,8 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
                                 input.contents,
                                 Some(&todo_text),
                                 Some(&issue.title),
+                                todo_at(input.todos, target)
+                                    .and_then(reconciler::close_on_delete_attribute),
                             );
                         }
                         Err(error) => {
@@ -225,6 +229,7 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
                 input.contents,
                 Some(&todo_text),
                 Some(&issue.title),
+                reconciler::close_on_delete_attribute(todo),
             );
         }
     }
@@ -315,11 +320,19 @@ fn todo_for<'a>(todos: &'a [TodoItem], reference: &str) -> Option<&'a TodoItem> 
         .find(|todo| todo.issue_ref() == Some(reference))
 }
 
-/// The delimiter-stripped comment text for the TODO at `target`.
-fn comment_text_for_todo(todos: &[TodoItem], target: &crate::reconciler::TodoTarget) -> String {
+/// The scanned TODO at `target`'s position.
+fn todo_at<'a>(
+    todos: &'a [TodoItem],
+    target: &crate::reconciler::TodoTarget,
+) -> Option<&'a TodoItem> {
     todos
         .iter()
         .find(|todo| todo.file_path == target.file && todo.line_number == target.line)
+}
+
+/// The delimiter-stripped comment text for the TODO at `target`.
+fn comment_text_for_todo(todos: &[TodoItem], target: &crate::reconciler::TodoTarget) -> String {
+    todo_at(todos, target)
         .map(|todo| todo.comment_text.clone())
         .unwrap_or_default()
 }
@@ -347,6 +360,7 @@ fn upsert_state(
     contents: &BTreeMap<PathBuf, String>,
     last_todo_text: Option<&str>,
     last_issue_title: Option<&str>,
+    close_on_delete: Option<bool>,
 ) {
     let content = contents.get(file).map(String::as_str).unwrap_or("");
     let anchor = Anchor::compute(content, line, n);
@@ -360,6 +374,7 @@ fn upsert_state(
         last_seen: Utc::now().to_rfc3339(),
         last_todo_text: last_todo_text.map(str::to_string),
         last_issue_title: last_issue_title.map(str::to_string),
+        close_on_delete,
     });
 }
 
@@ -553,6 +568,7 @@ pub async fn run_file<R: ?Sized + AsyncBufRead + Unpin>(
                     input.contents,
                     Some(&reconciler::todo_human_text(todo)),
                     Some(&issue.title),
+                    reconciler::close_on_delete_attribute(todo),
                 );
             }
             // VAL-CMD-034: a creation failure does not rewrite the TODO.
@@ -762,6 +778,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("fix".to_string()),
             last_issue_title: Some("fix".to_string()),
+            close_on_delete: None,
         });
         let mut p = policy();
         p.close_on_todo_delete = CloseOnTodoDelete::Always;
@@ -805,6 +822,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("fix".to_string()),
             last_issue_title: Some("fix".to_string()),
+            close_on_delete: None,
         });
         state
     }
@@ -982,6 +1000,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("old".to_string()),
             last_issue_title: Some("old".to_string()),
+            close_on_delete: None,
         });
         let mut p = policy();
         p.update_from = UpdateFrom::Issue;
@@ -1039,6 +1058,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("old".to_string()),
             last_issue_title: Some("old".to_string()),
+            close_on_delete: None,
         });
         let mut p = policy();
         p.update_from = UpdateFrom::Issue;

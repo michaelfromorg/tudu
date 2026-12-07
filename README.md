@@ -117,11 +117,18 @@ Attributes are comma-separated inside the parentheses.
 | `labels` | comma list | `labels=perf,cleanup` |
 | `assignee` | text | `assignee=@alice` |
 | `due` | date (YYYY-MM-DD) | `due=2025-09-01` |
-| `close_on_delete` | flag or `true`/`false` | `close_on_delete=true` |
+| `close_on_delete` | flag or `true`/`false`; beats the run-wide policy | `close_on_delete=true` |
 | `status` | text (quoted ok) | `status="In Progress"` |
-| `section` | text (quoted ok) | `section="parser"` |
+| `section` | text (quoted ok); added to the issue description | `section="parser"` |
 | `db` | Notion database alias | `db=tasks` |
-| `prop.<Name>` | provider property override | `prop.priority=high` |
+| `prop.<Name>` | Notion property or Jira field override | `prop.priority=high` |
+
+`scan` reports a `due` that is not a real date, or a `close_on_delete` other
+than `true`/`false`, as a malformed TODO.
+
+Issues filed on GitHub, GitLab, Jira, and Linear get a description linking
+back to the TODO's `path:line` (a web link when `origin` is known); Notion
+records it in `location_property`.
 
 Quoted values may contain commas and spaces: `section="a,b,c"` is a single text
 value, not a list.

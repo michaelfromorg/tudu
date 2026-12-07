@@ -372,7 +372,8 @@ impl IssueProvider for JiraProvider {
         fields.insert("summary".to_string(), serde_json::Value::String(new.title));
         let issue_type = new
             .properties
-            .get("issuetype")
+            .get("prop.issuetype")
+            .or_else(|| new.properties.get("issuetype"))
             .cloned()
             .unwrap_or_else(|| DEFAULT_ISSUE_TYPE.to_string());
         fields.insert(
@@ -403,6 +404,7 @@ impl IssueProvider for JiraProvider {
                 serde_json::Value::String(due.format("%Y-%m-%d").to_string()),
             );
         }
+        insert_prop_fields(&mut fields, &new.properties);
 
         let body = serde_json::json!({ "fields": serde_json::Value::Object(fields) });
         let url = format!("{}/issue", self.base_url);
@@ -434,15 +436,8 @@ impl IssueProvider for JiraProvider {
                 serde_json::Value::String(due.format("%Y-%m-%d").to_string()),
             );
         }
-        // Description updates are not exposed via IssuePatch today; prop.*
-        // overrides are emitted as field values where they look like Jira
-        // fields.
-        for (prop_key, prop_value) in &patch.properties {
-            fields.insert(
-                prop_key.clone(),
-                serde_json::Value::String(prop_value.clone()),
-            );
-        }
+        // Description updates are not exposed via IssuePatch today.
+        insert_prop_fields(&mut fields, &patch.properties);
 
         if !fields.is_empty() {
             let body = serde_json::json!({ "fields": serde_json::Value::Object(fields) });
@@ -516,6 +511,23 @@ impl IssueProvider for JiraProvider {
 struct CreatedIssue {
     #[serde(default)]
     key: String,
+}
+
+/// Copies `prop.<field>` overrides into a Jira `fields` object as plain
+/// string values, keyed by the field name without the `prop.` prefix (e.g.
+/// `prop.customfield_10010`). `prop.issuetype` is handled by `create` and other
+/// property keys belong to tudu, not Jira.
+fn insert_prop_fields(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    properties: &std::collections::BTreeMap<String, String>,
+) {
+    for (key, value) in properties {
+        if let Some(field) = key.strip_prefix("prop.")
+            && field != "issuetype"
+        {
+            fields.insert(field.to_string(), serde_json::Value::String(value.clone()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -855,6 +867,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created.identifier, "PROJ-125");
+    }
+
+    #[tokio::test]
+    async fn create_maps_prop_attributes_to_jira_fields() {
+        let server = MockServer::start().await;
+        let expected = serde_json::json!({
+            "fields": {
+                "issuetype": { "name": "Bug" },
+                "customfield_10010": "high",
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(expected))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "10047",
+                "key": "PROJ-126",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-126"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-126", "new")))
+            .mount(&server)
+            .await;
+        let mut new = NewIssue::from_title("Typed");
+        new.properties
+            .insert("prop.issuetype".to_string(), "Bug".to_string());
+        new.properties
+            .insert("prop.customfield_10010".to_string(), "high".to_string());
+
+        let created = provider_at(&server).create(new).await;
+
+        assert_eq!(created.unwrap().identifier, "PROJ-126");
+    }
+
+    #[tokio::test]
+    async fn update_sends_prop_attributes_without_the_prefix() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .and(body_partial_json(serde_json::json!({
+                "fields": { "customfield_10010": "high" }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-456"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_bean("PROJ-456", "indeterminate")),
+            )
+            .mount(&server)
+            .await;
+        let mut patch = IssuePatch::default();
+        patch
+            .properties
+            .insert("prop.customfield_10010".to_string(), "high".to_string());
+
+        let updated = provider_at(&server).update("jira:PROJ-456", patch).await;
+
+        assert_eq!(updated.unwrap().identifier, "PROJ-456");
     }
 
     #[tokio::test]

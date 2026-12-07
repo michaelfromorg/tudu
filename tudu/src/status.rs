@@ -268,6 +268,7 @@ mod tests {
             last_seen: last_seen.to_string(),
             last_todo_text: Some("old".to_string()),
             last_issue_title: Some("old".to_string()),
+            close_on_delete: None,
         }
     }
 

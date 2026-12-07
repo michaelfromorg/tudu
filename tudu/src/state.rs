@@ -201,6 +201,10 @@ pub struct TodoEntry {
     /// Last observed issue title, for conflict detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_issue_title: Option<String>,
+    /// The TODO's own `close_on_delete` attribute, kept so the choice still
+    /// applies once the comment is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_on_delete: Option<bool>,
 }
 
 /// The persisted form of an [`Anchor`].
@@ -337,6 +341,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("x".to_string()),
             last_issue_title: Some("x".to_string()),
+            close_on_delete: None,
         });
 
         let dir = tempdir();
@@ -371,6 +376,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
 
         let dir = tempdir();
@@ -522,6 +528,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         let dir = tempdir();
         let path = dir.join(".tudu/state.json");
@@ -566,6 +573,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         let dir = tempdir();
         let path = dir.join(".tudu/state.json");
@@ -623,6 +631,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         first.save(&path).expect("first save");
 
@@ -648,6 +657,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: Some("old text".to_string()),
             last_issue_title: Some("old title".to_string()),
+            close_on_delete: None,
         });
         let dir = tempdir();
         let path = dir.join(".tudu/state.json");
@@ -697,6 +707,7 @@ mod tests {
             last_seen: "2025-08-18T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         let dir = tempdir();
         let path = dir.join(".tudu/state.json");
@@ -735,6 +746,7 @@ mod tests {
             last_seen: "t1".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         state.upsert(TodoEntry {
             file: "a.rs".to_string(),
@@ -746,6 +758,7 @@ mod tests {
             last_seen: "t2".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         });
         assert_eq!(state.todos.len(), 1);
         assert_eq!(state.todos[0].line, 9);
@@ -788,6 +801,7 @@ mod tests {
             last_seen: "2026-01-01T00:00:00Z".to_string(),
             last_todo_text: None,
             last_issue_title: None,
+            close_on_delete: None,
         }
     }
 
