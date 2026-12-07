@@ -1224,15 +1224,28 @@ async fn validate_against_providers(
 
 /// Builds a validation registry from the configuration.
 ///
-/// Providers that can be instantiated today (Notion and GitHub) are included;
-/// other kinds are added by their own features. Returns an error when a
-/// provider's configuration is present but cannot be built (missing token,
-/// bad database).
+/// Returns an error when a provider's configuration is present but cannot be
+/// built (missing token, bad database). With `auth.type: none`, GitHub and
+/// GitLab are built without credentials and the token-only trackers are
+/// rejected.
 fn build_validation_registry(
     config: &Config,
 ) -> Result<ProviderRegistry, crate::providers::ProviderError> {
+    let anonymous = config.auth.auth_type == crate::config::AuthType::None;
     let mut registry = ProviderRegistry::new();
     for (name, provider_config) in &config.providers {
+        if anonymous
+            && !matches!(
+                provider_config,
+                ProviderConfig::Github(_) | ProviderConfig::Gitlab(_)
+            )
+        {
+            return Err(crate::providers::ProviderError::MissingCredential {
+                provider: provider_config.kind().as_str(),
+                what: "API token",
+                hint: "it has no anonymous access, so `auth.type: none` works only with github and gitlab".to_string(),
+            });
+        }
         match provider_config {
             ProviderConfig::Notion(notion) => {
                 let provider = NotionProvider::from_config(notion)?;
@@ -1252,7 +1265,11 @@ fn build_validation_registry(
                 registry.push(entry);
             }
             ProviderConfig::Github(github) => {
-                let provider = GithubProvider::new(github)?;
+                let provider = if anonymous {
+                    GithubProvider::anonymous(github)?
+                } else {
+                    GithubProvider::new(github)?
+                };
                 let entry = ProviderEntry::new(
                     name.clone(),
                     ProviderKind::Github,
@@ -1261,7 +1278,11 @@ fn build_validation_registry(
                 registry.push(entry);
             }
             ProviderConfig::Gitlab(gitlab) => {
-                let provider = GitlabProvider::new(gitlab)?;
+                let provider = if anonymous {
+                    GitlabProvider::anonymous(gitlab)?
+                } else {
+                    GitlabProvider::new(gitlab)?
+                };
                 let entry = ProviderEntry::new(
                     name.clone(),
                     ProviderKind::Gitlab,

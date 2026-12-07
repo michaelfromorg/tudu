@@ -202,7 +202,7 @@ sync:
   anchor_context_lines: 3
 
 auth:
-  type: apitoken
+  type: apitoken               # apitoken | none
   tokens_cache: ~/.tudu/authtokens.yaml
 
 output:
@@ -227,6 +227,11 @@ Tokens are resolved in this order for each provider:
 3. `TUDU_AUTH_TOKEN` (a single override for CI).
 4. The token cache at `auth.tokens_cache` (default `~/.tudu/authtokens.yaml`),
    keyed by the provider's name in `.tudu.yaml`.
+
+`auth.type: none` sends no credentials at all, even if a token is set, so
+`scan` can validate references against public GitHub or GitLab projects
+(GitHub allows 60 unauthenticated requests an hour). Notion, Jira and Linear
+have no anonymous access and are rejected with this setting.
 
 | Provider | Environment variable(s) |
 | --- | --- |

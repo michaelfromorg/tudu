@@ -89,14 +89,25 @@ impl GithubProvider {
     pub fn new(config: &GithubConfig) -> Result<Self, ProviderError> {
         let token = resolve_token(config.token.as_deref(), ProviderKind::Github)
             .ok_or_else(|| ProviderError::missing_token(ProviderKind::Github))?;
+        Self::build(config, Some(&token))
+    }
 
+    /// Builds a provider that sends no credentials (`auth.type: none`), for
+    /// public projects. Writes and private projects fail as unauthorized.
+    pub fn anonymous(config: &GithubConfig) -> Result<Self, ProviderError> {
+        Self::build(config, None)
+    }
+
+    fn build(config: &GithubConfig, token: Option<&str>) -> Result<Self, ProviderError> {
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "Authorization",
-            format!("Bearer {token}")
-                .parse()
-                .map_err(|_| ProviderError::Unauthorized)?,
-        );
+        if let Some(token) = token {
+            headers.insert(
+                "Authorization",
+                format!("Bearer {token}")
+                    .parse()
+                    .map_err(|_| ProviderError::Unauthorized)?,
+            );
+        }
         headers.insert(
             "Accept",
             GITHUB_ACCEPT

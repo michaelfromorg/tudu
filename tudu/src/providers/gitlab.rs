@@ -76,12 +76,23 @@ impl GitlabProvider {
     pub fn new(config: &GitlabConfig) -> Result<Self, ProviderError> {
         let token = resolve_token(config.token.as_deref(), ProviderKind::Gitlab)
             .ok_or_else(|| ProviderError::missing_token(ProviderKind::Gitlab))?;
+        Self::build(config, Some(&token))
+    }
 
+    /// Builds a provider that sends no credentials (`auth.type: none`), for
+    /// public projects. Writes and private projects fail as unauthorized.
+    pub fn anonymous(config: &GitlabConfig) -> Result<Self, ProviderError> {
+        Self::build(config, None)
+    }
+
+    fn build(config: &GitlabConfig, token: Option<&str>) -> Result<Self, ProviderError> {
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "PRIVATE-TOKEN",
-            token.parse().map_err(|_| ProviderError::Unauthorized)?,
-        );
+        if let Some(token) = token {
+            headers.insert(
+                "PRIVATE-TOKEN",
+                token.parse().map_err(|_| ProviderError::Unauthorized)?,
+            );
+        }
 
         let client = reqwest::Client::builder()
             .default_headers(headers)

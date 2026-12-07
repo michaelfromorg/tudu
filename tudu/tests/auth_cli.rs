@@ -119,3 +119,67 @@ async fn scan_authenticates_with_the_cached_token() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[tokio::test]
+async fn auth_none_sends_github_requests_without_credentials() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/42"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 42,
+            "title": "public issue",
+            "state": "open",
+            "html_url": "https://github.com/acme/app/issues/42",
+            "labels": [],
+            "assignees": [],
+        })))
+        .mount(&server)
+        .await;
+    let tree = TempTree::new("auth-none-github");
+    tree.write(
+        ".tudu.yaml",
+        &format!(
+            "auth:\n  type: none\ngithub:\n  owner: acme\n  repo: app\n  base_url: \"{}\"\n",
+            server.uri()
+        ),
+    );
+    tree.write("lib.rs", "// TODO(gh:acme/app#42): public issue\n");
+
+    tudu(&tree)
+        .env("GITHUB_TOKEN", "should-not-be-sent")
+        .args(["scan", "."])
+        .assert()
+        .success();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        !requests[0].headers.contains_key("authorization"),
+        "{:?}",
+        requests[0].headers
+    );
+}
+
+#[test]
+fn auth_none_rejects_notion_with_a_clear_error() {
+    let tree = TempTree::new("auth-none-notion");
+    tree.write(
+        ".tudu.yaml",
+        "auth:\n  type: none\nnotion:\n  base_url: http://127.0.0.1:9/v1\n  databases:\n    tasks:\n      database_id: db-tasks\n      prefix: TASK\n      id_property: ID\n      title_property: Name\n      status_property: Status\n      done_statuses: [Done]\n",
+    );
+    tree.write("lib.rs", "// TODO(TASK-1): x\n");
+
+    let output = tudu(&tree)
+        .env("NOTION_TOKEN", "unused")
+        .args(["sync", "."])
+        .output()
+        .unwrap();
+
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "no API token for notion; it has no anonymous access, so `auth.type: none` works only with github and gitlab"
+        ),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
