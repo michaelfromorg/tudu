@@ -98,24 +98,24 @@ impl TokenCache {
 
     /// Persists the cache to disk, creating the parent directory if needed.
     ///
-    /// An empty cache writes an empty file rather than deleting it, so the
-    /// cache path stays stable across runs.
+    /// The file holds secrets, so on Unix it is written owner-only (`0600`)
+    /// and a newly created parent directory is `0700`. An existing file with
+    /// looser permissions is tightened. An empty cache writes an empty file
+    /// rather than deleting it, so the cache path stays stable across runs.
     pub fn save(&self) -> Result<(), TokenCacheError> {
+        let write_error = |source| TokenCacheError::Write {
+            path: self.path.clone(),
+            source,
+        };
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
             && !parent.exists()
         {
-            fs::create_dir_all(parent).map_err(|source| TokenCacheError::Write {
-                path: self.path.clone(),
-                source,
-            })?;
+            create_private_dir(parent).map_err(write_error)?;
         }
         let yaml = serde_yaml::to_string(&self.tokens)
             .map_err(|source| TokenCacheError::Serialize { source })?;
-        fs::write(&self.path, yaml).map_err(|source| TokenCacheError::Write {
-            path: self.path.clone(),
-            source,
-        })?;
+        write_private_file(&self.path, yaml.as_bytes()).map_err(write_error)?;
         Ok(())
     }
 
@@ -197,6 +197,40 @@ pub fn resolve_token(
         .and_then(|cache| cache.get(provider_name))
         .filter(|token| !token.is_empty())
         .map(str::to_string)
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` only applies when the file is created; tighten an existing one.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    fs::write(path, bytes)
 }
 
 /// Expands a leading `~` to the user's home directory.
@@ -319,6 +353,55 @@ mod tests {
         let reloaded = TokenCache::load(&path).unwrap();
         assert_eq!(reloaded.get("notion"), Some("secret_notion"));
         assert_eq!(reloaded.get("github"), Some("ghp_secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_creates_the_file_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("perms-new");
+        let path = dir.join("authtokens.yaml");
+        let mut cache = TokenCache::load(&path).unwrap();
+        cache.set("notion", "secret");
+
+        cache.save().unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_tightens_an_existing_world_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("perms-existing");
+        let path = dir.write("authtokens.yaml", "");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut cache = TokenCache::load(&path).unwrap();
+        cache.set("notion", "secret");
+
+        cache.save().unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_creates_a_missing_parent_directory_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("perms-dir");
+        let path = dir.join("dot-tudu").join("authtokens.yaml");
+        let cache = TokenCache::load(&path).unwrap();
+
+        cache.save().unwrap();
+
+        let mode = std::fs::metadata(dir.join("dot-tudu"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]

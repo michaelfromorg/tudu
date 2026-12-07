@@ -218,16 +218,26 @@ Tokens are resolved in this order for each provider:
 1. The `token:` field in `.tudu.yaml` (avoid committing secrets).
 2. Provider-specific environment variables (recommended).
 3. `TUDU_AUTH_TOKEN` (a single override for CI).
+4. The token cache at `auth.tokens_cache` (default `~/.tudu/authtokens.yaml`),
+   keyed by the provider's name in `.tudu.yaml`.
 
 | Provider | Environment variable(s) |
 | --- | --- |
 | Notion | `NOTION_TOKEN` |
 | GitHub | `GITHUB_TOKEN` |
 | GitLab | `GITLAB_TOKEN` |
-| Jira | `JIRA_API_TOKEN` (+ `JIRA_EMAIL`, `JIRA_SERVER`) |
+| Jira | `JIRA_TOKEN` or `JIRA_API_TOKEN` (+ `JIRA_EMAIL`, `JIRA_SERVER`) |
 | Linear | `LINEAR_API_KEY` |
 
-The token cache at `~/.tudu/authtokens.yaml` is created with `0600` permissions.
+Store a token in the cache once instead of exporting it in every shell:
+
+```sh
+printenv NOTION_TOKEN | tudu auth set notion
+tudu auth remove notion
+```
+
+The cache file is written owner-only (`0600`, in a `0700` directory on first
+creation).
 
 ### Ignore files
 
@@ -331,6 +341,7 @@ tudu sync [PATH] [--dry-run] [--apply] [--update-from SOURCE] [--close-on-todo-d
 tudu file [PATH] [--db NAME] [--interactive] [--apply] [flags]
 tudu link --id REF --file PATH --line N -- "comment text"
 tudu status [PATH] [--since DATE] [flags]
+tudu auth set|remove PROVIDER [--config FILE] [--basepath DIR]
 ```
 
 Common flags (available on most subcommands): `--config FILE`,

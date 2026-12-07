@@ -737,6 +737,16 @@ impl ProviderConfig {
         resolve_token(configured, self.kind())
     }
 
+    fn token_slot(&mut self) -> &mut Option<String> {
+        match self {
+            Self::Notion(config) => &mut config.token,
+            Self::Github(config) => &mut config.token,
+            Self::Gitlab(config) => &mut config.token,
+            Self::Jira(config) => &mut config.token,
+            Self::Linear(config) => &mut config.token,
+        }
+    }
+
     /// Validates provider-specific invariants.
     fn validate(&self, name: &str) -> Result<()> {
         match self {
@@ -797,15 +807,11 @@ impl ProviderConfig {
 }
 
 /// Resolves a provider token from config, provider env vars, then the override.
+///
+/// The token cache is not consulted here; [`Config::fill_tokens_from_cache`]
+/// copies cached tokens into the provider entries before providers are built.
 pub fn resolve_token(configured: Option<&str>, kind: ProviderKind) -> Option<String> {
-    if let Some(token) = configured.filter(|token| !token.is_empty()) {
-        return Some(token.to_string());
-    }
-    kind.token_env_vars()
-        .iter()
-        .chain(std::iter::once(&TOKEN_OVERRIDE_ENV))
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|token| !token.is_empty())
+    crate::providers::tokens::resolve_token(configured, kind, None, "")
 }
 
 fn join_keys<'a>(keys: impl Iterator<Item = &'a String>) -> String {
@@ -974,6 +980,23 @@ impl Config {
                     gitlab.project = path.clone();
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Copies tokens from the on-disk cache into provider entries that would
+    /// otherwise have none.
+    ///
+    /// The cache is the last resort: a `token` in `.tudu.yaml`, a provider
+    /// environment variable, or [`TOKEN_OVERRIDE_ENV`] all win over it. Cache
+    /// slots are keyed by the provider's name in `.tudu.yaml`.
+    pub fn fill_tokens_from_cache(&mut self, cache: &crate::providers::TokenCache) {
+        for (name, provider) in &mut self.providers {
+            if provider.token().is_some() {
+                continue;
+            }
+            if let Some(token) = cache.get(name).filter(|token| !token.is_empty()) {
+                *provider.token_slot() = Some(token.to_string());
             }
         }
     }
@@ -1259,6 +1282,35 @@ mod tests {
     fn unknown_origin_host_leaves_hash_shorthand_kind_unset() {
         let config = Config::from_yaml_str("origin: git.example.com/acme/widgets\n").unwrap();
         assert_eq!(config.hash_shorthand_kind(), None);
+    }
+
+    #[test]
+    fn cached_token_fills_a_provider_without_one() {
+        let mut config = Config::from_yaml_str("linear:\n  team: ENG\n").unwrap();
+        let mut cache = crate::providers::TokenCache::default();
+        cache.set("linear", "cached-key");
+
+        config.fill_tokens_from_cache(&cache);
+
+        assert_eq!(
+            config.linear().unwrap().token.as_deref(),
+            Some("cached-key")
+        );
+    }
+
+    #[test]
+    fn configured_token_wins_over_the_cache() {
+        let mut config =
+            Config::from_yaml_str("linear:\n  team: ENG\n  token: from-config\n").unwrap();
+        let mut cache = crate::providers::TokenCache::default();
+        cache.set("linear", "cached-key");
+
+        config.fill_tokens_from_cache(&cache);
+
+        assert_eq!(
+            config.linear().unwrap().token.as_deref(),
+            Some("from-config")
+        );
     }
 
     #[test]

@@ -37,6 +37,34 @@ pub enum Command {
     Link(LinkArgs),
     /// Report drift between TODOs and issue tracker state (read-only).
     Status(StatusArgs),
+    /// Store or forget provider tokens in the token cache.
+    #[command(subcommand)]
+    Auth(AuthCommand),
+}
+
+/// `tudu auth` subcommands.
+#[derive(Subcommand, Debug, Clone)]
+pub enum AuthCommand {
+    /// Save a provider's token, read from stdin, to the token cache.
+    Set(AuthArgs),
+    /// Remove a provider's token from the token cache.
+    Remove(AuthArgs),
+}
+
+/// Arguments for `tudu auth set` and `tudu auth remove`.
+#[derive(Parser, Debug, Clone)]
+pub struct AuthArgs {
+    /// The provider's name in `.tudu.yaml` (e.g. `notion` or `my-github`).
+    #[arg(value_name = "PROVIDER")]
+    pub provider: String,
+
+    /// Configuration file to use (defaults to `<basepath>`/.tudu.yaml).
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Directory to look for `.tudu.yaml` in (defaults to the current directory).
+    #[arg(long, value_name = "DIR")]
+    pub basepath: Option<PathBuf>,
 }
 
 /// Arguments for the `tudu scan` subcommand.
@@ -240,7 +268,7 @@ impl Args {
             Command::Scan(scan) => scan.verbose,
             Command::Sync(sync) => sync.verbose,
             Command::File(file) => file.verbose,
-            Command::Link(_) => false,
+            Command::Link(_) | Command::Auth(_) => false,
             Command::Status(status) => status.verbose,
         }
     }
@@ -254,14 +282,86 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
         Command::File(file_args) => run_file_command(file_args).await,
         Command::Link(link_args) => run_link_command(link_args),
         Command::Status(status_args) => run_status_command(status_args).await,
+        Command::Auth(auth) => run_auth_command(auth),
     }
+}
+
+/// Loads configuration and fills provider tokens from the token cache.
+fn load_config(explicit: Option<&Path>, basepath: &Path) -> anyhow::Result<Config> {
+    let mut config = Config::load(explicit, basepath).context("failed to load configuration")?;
+    if config.auth.auth_type == crate::config::AuthType::ApiToken && !config.providers.is_empty() {
+        let cache = load_token_cache(&config)?;
+        config.fill_tokens_from_cache(&cache);
+    }
+    Ok(config)
+}
+
+fn load_token_cache(config: &Config) -> anyhow::Result<crate::providers::TokenCache> {
+    let path = crate::providers::tokens::expand_tilde(&config.auth.tokens_cache.to_string_lossy());
+    crate::providers::TokenCache::load(&path).context("failed to load the token cache")
+}
+
+/// Runs `tudu auth set|remove`.
+fn run_auth_command(command: &AuthCommand) -> anyhow::Result<()> {
+    let args = match command {
+        AuthCommand::Set(args) | AuthCommand::Remove(args) => args,
+    };
+    let basepath = args.basepath.clone().unwrap_or_else(|| PathBuf::from("."));
+    let config =
+        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    if config.provider(&args.provider).is_none() {
+        let known: Vec<&str> = config.providers.keys().map(String::as_str).collect();
+        anyhow::bail!(
+            "no provider named '{}' in the configuration (configured: {})",
+            args.provider,
+            if known.is_empty() {
+                "none".to_string()
+            } else {
+                known.join(", ")
+            }
+        );
+    }
+    let mut cache = load_token_cache(&config)?;
+    match command {
+        AuthCommand::Set(_) => {
+            let mut token = String::new();
+            std::io::stdin()
+                .read_line(&mut token)
+                .context("failed to read the token from stdin")?;
+            let token = token.trim();
+            if token.is_empty() {
+                anyhow::bail!(
+                    "no token on stdin; pipe it in, e.g. `printenv NOTION_TOKEN | tudu auth set notion`"
+                );
+            }
+            cache.set(&args.provider, token);
+            cache.save().context("failed to save the token cache")?;
+            eprintln!(
+                "Saved token for '{}' to {}",
+                args.provider,
+                cache.path().display()
+            );
+        }
+        AuthCommand::Remove(_) => {
+            if cache.remove(&args.provider).is_none() {
+                eprintln!("No cached token for '{}'", args.provider);
+                return Ok(());
+            }
+            cache.save().context("failed to save the token cache")?;
+            eprintln!(
+                "Removed token for '{}' from {}",
+                args.provider,
+                cache.path().display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Runs the `tudu scan` subcommand.
 async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
     let basepath = args.basepath();
-    let config =
-        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    let config = load_config(args.config.as_deref(), &basepath)?;
 
     let format = resolve_format(args, &config)?;
     let verbose = resolve_verbose(args, &config);
@@ -394,8 +494,7 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
 /// Runs the `tudu sync` subcommand.
 async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
     let basepath = sync_basepath(args);
-    let config =
-        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    let config = load_config(args.config.as_deref(), &basepath)?;
 
     let format = resolve_sync_format(args, &config)?;
     let verbose = args.verbose || config.output.verbose;
@@ -511,8 +610,7 @@ fn count_drift_actions(plan: &crate::reconciler::Plan) -> usize {
 /// Runs the `tudu file` subcommand.
 async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
     let basepath = file_basepath(args);
-    let config =
-        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    let config = load_config(args.config.as_deref(), &basepath)?;
 
     let format = resolve_file_format(args, &config)?;
     let verbose = args.verbose || config.output.verbose;
@@ -603,8 +701,7 @@ fn run_link_command(args: &LinkArgs) -> anyhow::Result<()> {
 /// Runs the `tudu status` subcommand.
 async fn run_status_command(args: &StatusArgs) -> anyhow::Result<()> {
     let basepath = status_basepath(args);
-    let config =
-        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    let config = load_config(args.config.as_deref(), &basepath)?;
 
     let format = resolve_status_format(args, &config)?;
     let verbose = args.verbose || config.output.verbose;
