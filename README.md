@@ -338,10 +338,13 @@ Auth uses basic auth with `JIRA_EMAIL` + `JIRA_API_TOKEN`. Reference forms:
 providers:
   linear:
     type: linear
-    team: ENG
+    team: ENG   # team key or UUID
 ```
 
 Reference forms: `lin:LIN-123`, `LIN-123` (shorthand via `issue_tracker: linear`).
+
+`labels`, `assignee` (display name, full name or email) and `status` take the
+names you see in Linear; tudu looks them up in the issue's team, case-insensitively.
 
 ---
 
