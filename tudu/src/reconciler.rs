@@ -146,6 +146,8 @@ pub enum Action {
         reference: String,
         /// The prompt to surface to the user.
         prompt: String,
+        /// The provider that would close the issue if approved.
+        provider: String,
     },
     /// Drift surfaced without a write (e.g. `update_from=none`, reopened issue).
     Warning {
@@ -212,7 +214,7 @@ pub enum Approval {
     /// auto-closing or erroring.
     #[default]
     NonInteractive,
-    /// Approve all pending closes (used by tests and `--yes` style flows).
+    /// Approve all pending closes (`tudu sync --yes`).
     ApproveAll,
 }
 
@@ -845,6 +847,7 @@ async fn reconcile_removed(
                 prompt: format!(
                     "TODO for {reference} was removed; close the issue? (close_on_delete=ask)"
                 ),
+                provider: provider_entry.name.clone(),
             }),
             Approval::ApproveAll => plan.actions.push(Action::Close {
                 reference: reference.to_string(),

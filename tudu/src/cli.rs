@@ -113,9 +113,36 @@ pub struct SyncArgs {
     pub update_from: Option<String>,
 
     /// What happens to an issue whose TODO was deleted: ask, never, or always
-    /// (overrides config `sync.close_on_todo_delete`).
+    /// (overrides config `sync.close_on_todo_delete`). With `ask`, `--apply`
+    /// prompts per issue when stdin is a terminal and defers otherwise.
     #[arg(long, value_name = "POLICY")]
     pub close_on_todo_delete: Option<String>,
+
+    /// Approve every `ask` close without prompting.
+    #[arg(short, long)]
+    pub yes: bool,
+
+    /// File issues for plain untracked TODOs too (overrides config
+    /// `sync.create_on_missing`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub create_on_missing: Option<bool>,
+
+    /// Make two-way sync the default direction for TODOs without a `bidir` or
+    /// `one_way` attribute (overrides config `sync.default_direction`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub bidir_default: Option<bool>,
 
     /// Show verbose output (per-file/provider planning details).
     #[arg(short, long)]
@@ -514,7 +541,11 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
     let contents = read_file_contents(&todos, &state);
 
     let apply = args.apply && !args.dry_run;
-    let approval = crate::reconciler::Approval::NonInteractive;
+    let approval = if args.yes {
+        crate::reconciler::Approval::ApproveAll
+    } else {
+        crate::reconciler::Approval::NonInteractive
+    };
 
     // CLI flags override the configured reconciliation policy.
     let mut policy = config.sync.clone();
@@ -528,6 +559,25 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
             anyhow::anyhow!("invalid --close-on-todo-delete value: {err}")
         })?;
     }
+    if let Some(value) = args.create_on_missing {
+        policy.create_on_missing = value;
+    }
+    if let Some(bidir) = args.bidir_default {
+        policy.default_direction = if bidir {
+            crate::config::SyncDirection::Bidir
+        } else {
+            crate::config::SyncDirection::OneWay
+        };
+    }
+
+    use std::io::IsTerminal;
+    let prompt_on_terminal = |prompt: &str| confirm_on_terminal(prompt);
+    let confirm: Option<&(dyn Fn(&str) -> bool + Sync)> =
+        if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            Some(&prompt_on_terminal)
+        } else {
+            None
+        };
 
     let input = crate::sync::SyncInput {
         todos: &todos,
@@ -536,6 +586,7 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
         policy: &policy,
         contents: &contents,
         approval,
+        confirm,
         apply,
         origin: config.origin.as_deref(),
     };
@@ -567,6 +618,18 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Asks `prompt` on stderr and reads a yes/no answer from stdin (default no).
+fn confirm_on_terminal(prompt: &str) -> bool {
+    use std::io::Write;
+    eprint!("{prompt} [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// Whether the sync plan has drift that should gate the exit code.
@@ -681,6 +744,11 @@ async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
 
 /// Runs the `tudu link` subcommand.
 fn run_link_command(args: &LinkArgs) -> anyhow::Result<()> {
+    let basepath = args.basepath.clone().unwrap_or_else(|| PathBuf::from("."));
+    let config =
+        Config::load(args.config.as_deref(), &basepath).context("failed to load configuration")?;
+    ensure_reference_routes(&config, &args.id)?;
+
     let result = crate::link::link(&crate::link::LinkInput {
         reference: &args.id,
         file: &args.file,
@@ -692,6 +760,26 @@ fn run_link_command(args: &LinkArgs) -> anyhow::Result<()> {
     let report = output::render_link_report(&result);
     print!("{report}");
     Ok(())
+}
+
+/// Fails when providers are configured but none would own `reference`, so a
+/// typo like `TAKS-1` is caught before the file is edited. Without providers
+/// any well-formed reference is accepted.
+fn ensure_reference_routes(config: &Config, reference: &str) -> anyhow::Result<()> {
+    if config.providers.is_empty() {
+        return Ok(());
+    }
+    let registry = crate::providers::registry::mock_registry_from_config(config);
+    match registry.route(reference) {
+        Route::Hit(_) => Ok(()),
+        Route::MissingProvider(kind) => {
+            anyhow::bail!("no {kind} provider configured for '{reference}'")
+        }
+        Route::UnknownPrefix(prefix) => {
+            anyhow::bail!("no configured provider uses the '{prefix}' prefix for '{reference}'")
+        }
+        Route::Unroutable => anyhow::bail!("cannot route reference '{reference}'"),
+    }
 }
 
 // ---------------------------------------------------------------------------

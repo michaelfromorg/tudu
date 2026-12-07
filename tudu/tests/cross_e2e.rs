@@ -2293,3 +2293,99 @@ async fn ref_edited_in_place_does_not_close_the_old_issue() {
         "TASK-60 must not be closed: {requests:?}\nstdout: {stdout}"
     );
 }
+
+/// `--yes` approves `close_on_delete=ask` closes without a prompt.
+#[tokio::test]
+async fn yes_flag_approves_ask_closes() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(60, "TASK", "In Progress", "open work")).await;
+    mount_tasks_patch(
+        &server,
+        "page-TASK-60",
+        notion_page(60, "TASK", "Done", "open work"),
+    )
+    .await;
+    let tree = TempTree::new("yes-flag");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "line1\nline2\n");
+    write_state_entry(&tree, "lib.rs", 2, "TASK-60", "open work", "open work");
+
+    let (_stdout, stderr, ok) = run(
+        &tree,
+        &["sync", "--apply", "--close-on-todo-delete", "ask", "--yes"],
+        Some(&tree),
+    );
+
+    assert!(ok, "{stderr}");
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().any(|r| r.method == "PATCH"),
+        "close (PATCH) called: {requests:?}"
+    );
+}
+
+/// Without a terminal or `--yes`, `ask` defers instead of closing.
+#[tokio::test]
+async fn ask_without_terminal_or_yes_defers() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(60, "TASK", "In Progress", "open work")).await;
+    let tree = TempTree::new("ask-defers");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "line1\nline2\n");
+    write_state_entry(&tree, "lib.rs", 2, "TASK-60", "open work", "open work");
+
+    let (stdout, _stderr, _ok) = run(
+        &tree,
+        &["sync", "--apply", "--close-on-todo-delete", "ask"],
+        Some(&tree),
+    );
+
+    assert!(stdout.contains("decision"), "{stdout}");
+}
+
+/// `--create-on-missing` plans issues for plain untracked TODOs.
+#[tokio::test]
+async fn create_on_missing_flag_plans_issues_for_untracked_todos() {
+    let server = MockServer::start().await;
+    let tree = TempTree::new("create-on-missing-flag");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "// TODO: add retries\n");
+
+    let (stdout, _stderr, _ok) = run(&tree, &["sync", "--create-on-missing"], Some(&tree));
+
+    assert!(stdout.contains("create:"), "{stdout}");
+}
+
+/// `--bidir-default` lets issue-side title changes rewrite plain TODOs.
+#[tokio::test]
+async fn bidir_default_flag_allows_issue_to_comment_rewrites() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(70, "TASK", "In Progress", "new title")).await;
+    let tree = TempTree::new("bidir-default-flag");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "// TODO(TASK-70): old title\n");
+    write_state_entry(&tree, "lib.rs", 1, "TASK-70", "old title", "old title");
+
+    let (stdout, _stderr, _ok) = run(
+        &tree,
+        &["sync", "--update-from", "issue", "--bidir-default"],
+        Some(&tree),
+    );
+
+    assert!(stdout.contains("rewrite:"), "{stdout}");
+}
+
+/// Without `--bidir-default`, the same drift is blocked by one-way sync.
+#[tokio::test]
+async fn one_way_default_blocks_issue_to_comment_rewrites() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(70, "TASK", "In Progress", "new title")).await;
+    let tree = TempTree::new("one-way-default");
+    write_notion_config(&tree, &server);
+    tree.write("lib.rs", "// TODO(TASK-70): old title\n");
+    write_state_entry(&tree, "lib.rs", 1, "TASK-70", "old title", "old title");
+
+    let (stdout, _stderr, _ok) = run(&tree, &["sync", "--update-from", "issue"], Some(&tree));
+
+    assert!(!stdout.contains("rewrite:"), "{stdout}");
+}

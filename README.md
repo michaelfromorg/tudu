@@ -337,17 +337,18 @@ Reference forms: `lin:LIN-123`, `LIN-123` (shorthand via `issue_tracker: linear`
 
 ```
 tudu scan [PATH] [--format json|standard] [--verbose] [--config FILE] [--basepath DIR]
-tudu sync [PATH] [--dry-run] [--apply] [--update-from SOURCE] [--close-on-todo-delete POLICY] [flags]
+tudu sync [PATH] [--dry-run] [--apply] [--update-from SOURCE] [--close-on-todo-delete POLICY]
+          [--yes] [--create-on-missing[=BOOL]] [--bidir-default[=BOOL]] [flags]
 tudu file [PATH] [--db NAME] [--interactive] [--apply] [flags]
-tudu link --id REF --file PATH --line N -- "comment text"
+tudu link --id REF --file PATH --line N [--config FILE] [--basepath DIR] -- "comment text"
 tudu status [PATH] [--since DATE] [flags]
 tudu auth set|remove PROVIDER [--config FILE] [--basepath DIR]
 ```
 
 Common flags (available on most subcommands): `--config FILE`,
 `--basepath DIR`, `--format json|standard`, `--verbose`. Availability is
-noted per command below; for example `--format` applies to `scan`, `sync`,
-`file`, and `status`, while `--verbose` is offered by `scan` and `sync`.
+noted per command below; `--format` and `--verbose` apply to `scan`, `sync`,
+`file`, and `status`.
 
 ### `tudu scan`
 
@@ -371,7 +372,12 @@ place and posts tracker updates.
 tudu sync --dry-run
 tudu sync --apply
 tudu sync --update-from comment --close-on-todo-delete always
+tudu sync --apply --create-on-missing --bidir-default
 ```
+
+With `close_on_todo_delete: ask`, `--apply` asks before closing each issue
+whose TODO was removed when run in a terminal; `--yes` approves them all. In
+CI (no terminal) the closes are reported as pending decisions and skipped.
 
 ### `tudu file`
 
@@ -391,6 +397,11 @@ Add or update a tracked TODO at a specific file/line location.
 ```sh
 tudu link --id TASK-321 --file src/lib.rs --line 120 -- "Refactor allocator"
 ```
+
+When `.tudu.yaml` (from `--config`, or `--basepath`/the current directory)
+configures providers, the reference must route to one of them, so a typo
+fails before the file is touched. `link` writes in place: you named the exact
+location.
 
 ### `tudu status`
 

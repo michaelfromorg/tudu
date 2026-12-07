@@ -51,6 +51,9 @@ pub struct SyncInput<'a> {
     pub contents: &'a BTreeMap<PathBuf, String>,
     /// Approval for `close_on_delete=ask` decisions.
     pub approval: Approval,
+    /// Asks a human to approve one deferred decision (the argument is its
+    /// prompt). Consulted only with `apply`; `None` leaves decisions deferred.
+    pub confirm: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     /// Whether to apply edits/mutations in place (`true`) or write patches
     /// (`false`).
     pub apply: bool,
@@ -80,7 +83,7 @@ pub struct SyncResult {
 
 /// Runs one sync pass: reconcile, write, mutate providers, update state.
 pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
-    let plan = reconciler::reconcile(
+    let mut plan = reconciler::reconcile(
         input.todos,
         input.registry,
         input.state,
@@ -90,6 +93,12 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
         input.origin,
     )
     .await;
+
+    if input.apply
+        && let Some(confirm) = input.confirm
+    {
+        resolve_decisions(&mut plan, confirm);
+    }
 
     let mut file_edits: Vec<FileEdit> = plan.file_edits(input.todos);
     let mut created: Vec<Issue> = Vec::new();
@@ -263,6 +272,25 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
         closed,
         updated,
         errors,
+    }
+}
+
+/// Turns each deferred close the user approves into a `Close` action.
+fn resolve_decisions(plan: &mut Plan, confirm: &(dyn Fn(&str) -> bool + Sync)) {
+    for action in &mut plan.actions {
+        if let Action::Decision {
+            reference,
+            prompt,
+            provider,
+        } = action
+            && confirm(prompt)
+        {
+            *action = Action::Close {
+                reference: reference.clone(),
+                reason: crate::providers::CloseReason::Completed,
+                provider: provider.clone(),
+            };
+        }
     }
 }
 
@@ -652,6 +680,7 @@ mod tests {
             policy: &policy(),
             contents: &map,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
         };
@@ -690,6 +719,7 @@ mod tests {
             policy: &policy(),
             contents: &map2,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
         };
@@ -742,6 +772,7 @@ mod tests {
             policy: &p,
             contents: &BTreeMap::new(),
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
         };
@@ -756,6 +787,122 @@ mod tests {
                 |c| matches!(c, crate::providers::MockCall::Close { id, .. } if id == "TASK-1")
             )
         );
+    }
+
+    fn state_with_removed_task_1() -> StateFile {
+        let mut state = StateFile::new();
+        state.upsert(crate::state::TodoEntry {
+            file: "src/lib.rs".to_string(),
+            line: 2,
+            reference: "TASK-1".to_string(),
+            anchor: crate::state::AnchorEntry::from_anchor(crate::anchor::Anchor::compute(
+                "a\n// TODO(TASK-1): fix\nb\n",
+                2,
+                3,
+            )),
+            etag: None,
+            last_modified: None,
+            last_seen: "2025-08-18T00:00:00Z".to_string(),
+            last_todo_text: Some("fix".to_string()),
+            last_issue_title: Some("fix".to_string()),
+        });
+        state
+    }
+
+    #[tokio::test]
+    async fn approved_ask_decision_closes_the_issue() {
+        let (registry, provider) = registry_with(Arc::new(MockProvider::with_issues(
+            "mock",
+            vec![issue("TASK-1", "fix", IssueState::Open)],
+        )));
+        let mut p = policy();
+        p.close_on_todo_delete = CloseOnTodoDelete::Ask;
+        let approve = |_: &str| true;
+        let input = SyncInput {
+            todos: &[],
+            registry: &registry,
+            state: &state_with_removed_task_1(),
+            policy: &p,
+            contents: &BTreeMap::new(),
+            approval: Approval::NonInteractive,
+            confirm: Some(&approve),
+            apply: true,
+            origin: None,
+        };
+
+        run_sync(&input).await;
+
+        assert!(
+            provider.calls().iter().any(
+                |c| matches!(c, crate::providers::MockCall::Close { id, .. } if id == "TASK-1")
+            ),
+            "{:?}",
+            provider.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn declined_ask_decision_leaves_the_issue_open() {
+        let (registry, _provider) = registry_with(Arc::new(MockProvider::with_issues(
+            "mock",
+            vec![issue("TASK-1", "fix", IssueState::Open)],
+        )));
+        let mut p = policy();
+        p.close_on_todo_delete = CloseOnTodoDelete::Ask;
+        let decline = |_: &str| false;
+        let input = SyncInput {
+            todos: &[],
+            registry: &registry,
+            state: &state_with_removed_task_1(),
+            policy: &p,
+            contents: &BTreeMap::new(),
+            approval: Approval::NonInteractive,
+            confirm: Some(&decline),
+            apply: true,
+            origin: None,
+        };
+
+        let result = run_sync(&input).await;
+
+        assert!(
+            result
+                .plan
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Decision { reference, .. } if reference == "TASK-1")),
+            "{:?}",
+            result.plan.actions
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_decision_is_not_prompted_in_dry_run() {
+        let (registry, _provider) = registry_with(Arc::new(MockProvider::with_issues(
+            "mock",
+            vec![issue("TASK-1", "fix", IssueState::Open)],
+        )));
+        let mut p = policy();
+        p.close_on_todo_delete = CloseOnTodoDelete::Ask;
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let record = |_: &str| {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        };
+        let input = SyncInput {
+            todos: &[],
+            registry: &registry,
+            state: &state_with_removed_task_1(),
+            policy: &p,
+            contents: &BTreeMap::new(),
+            approval: Approval::NonInteractive,
+            confirm: Some(&record),
+            apply: false,
+            origin: None,
+        };
+
+        run_sync(&input).await;
+
+        assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// VAL-SYNC-063: end-to-end annotate flow (closed issue → annotate TODO).
@@ -783,6 +930,7 @@ mod tests {
             policy: &p,
             contents: &map,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
         };
@@ -848,6 +996,7 @@ mod tests {
             policy: &p,
             contents: &map,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: false,
             origin: None,
         };
@@ -906,6 +1055,7 @@ mod tests {
             policy: &p,
             contents: &map,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: false,
             origin: None,
         })
@@ -925,6 +1075,7 @@ mod tests {
             policy: &p,
             contents: &map2,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
         })
@@ -942,6 +1093,7 @@ mod tests {
             policy: &p,
             contents: &map3,
             approval: Approval::NonInteractive,
+            confirm: None,
             apply: true,
             origin: None,
         })
