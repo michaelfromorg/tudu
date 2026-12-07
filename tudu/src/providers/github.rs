@@ -76,6 +76,11 @@ pub struct GithubProvider {
     retry: RetryPolicy,
 }
 
+/// Seconds from `now` until the Unix time `reset`, zero if it has passed.
+fn seconds_until(reset: i64, now: i64) -> u64 {
+    u64::try_from(reset - now).unwrap_or(0)
+}
+
 impl GithubProvider {
     /// Builds a GitHub provider from a [`GithubConfig`].
     ///
@@ -224,11 +229,13 @@ impl GithubProvider {
                     .and_then(|value| value.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok());
                 if remaining == Some(0) {
+                    // X-RateLimit-Reset is a Unix time, not a delay.
                     let retry_after = response
                         .headers()
                         .get("X-RateLimit-Reset")
                         .and_then(|value| value.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok());
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .map(|reset| seconds_until(reset, chrono::Utc::now().timestamp()));
                     ProviderError::RateLimited { retry_after }
                 } else {
                     ProviderError::Forbidden
@@ -813,7 +820,8 @@ mod tests {
         let provider = provider_at(&server);
         let error = provider.fetch("gh:acme/app#42").await.unwrap_err();
         match error {
-            ProviderError::RateLimited { retry_after } => assert_eq!(retry_after, Some(1690000000)),
+            // The reset is in the past, so there is nothing left to wait.
+            ProviderError::RateLimited { retry_after } => assert_eq!(retry_after, Some(0)),
             other => panic!("expected RateLimited, got {other:?}"),
         }
     }
@@ -904,5 +912,15 @@ mod tests {
             FetchOutcome::Updated { etag, .. } => assert_eq!(etag.as_deref(), Some("\"fresh\"")),
             other => panic!("expected Updated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn seconds_until_a_future_reset() {
+        assert_eq!(seconds_until(1_700_000_900, 1_700_000_000), 900);
+    }
+
+    #[test]
+    fn seconds_until_a_past_reset_is_zero() {
+        assert_eq!(seconds_until(1_700_000_000, 1_700_000_900), 0);
     }
 }

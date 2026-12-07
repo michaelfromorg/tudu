@@ -1591,7 +1591,7 @@ async fn cross_050_provider_error_continues() {
     // Notion returns 500.
     Mock::given(method("POST"))
         .and(path("/v1/databases/db-tasks/query"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(500).insert_header("Retry-After", "0"))
         .mount(&notion)
         .await;
     // GitHub responds normally.
@@ -1656,9 +1656,13 @@ async fn cross_051_apply_error_partial_report() {
     .await;
     Mock::given(method("PATCH"))
         .and(path("/v1/pages/page-TASK-2"))
-        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
-            "message": "internal server error"
-        })))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .insert_header("Retry-After", "0")
+                .set_body_json(serde_json::json!({
+                    "message": "internal server error"
+                })),
+        )
         .mount(&server)
         .await;
 

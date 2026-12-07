@@ -43,7 +43,10 @@ impl RetryPolicy {
 }
 
 /// Sends `request`, retrying `429`, `5xx`, a `403` that carries
-/// `Retry-After` (GitHub's secondary rate limit) and transport errors.
+/// `Retry-After` (GitHub's secondary rate limit) and transport errors other
+/// than a refused connection. An unreachable tracker stays unreachable for
+/// longer than any backoff here, and retrying it would cost every TODO the
+/// full backoff.
 ///
 /// The wait is the response's `Retry-After` when present, else exponential
 /// backoff. Once retries run out, or the tracker asks for a wait longer than
@@ -73,7 +76,7 @@ pub(crate) async fn send_with_retry(
                 wait
             }
             Err(error) => {
-                if attempt >= policy.max_retries {
+                if error.is_connect() || attempt >= policy.max_retries {
                     return Err(ProviderError::from(error));
                 }
                 (policy.base_delay * 2u32.pow(attempt)).min(policy.max_delay)
@@ -182,6 +185,25 @@ mod tests {
         .await;
 
         assert_eq!(get(fast(), &server).await, 429);
+    }
+
+    #[tokio::test]
+    async fn refused_connection_fails_without_waiting() {
+        let slow = RetryPolicy {
+            max_retries: 5,
+            base_delay: Duration::from_secs(10),
+            max_delay: Duration::from_secs(30),
+        };
+        let request = reqwest::Client::new().get("http://127.0.0.1:1/x");
+
+        let result = tokio::time::timeout(Duration::from_secs(5), send_with_retry(&slow, request))
+            .await
+            .expect("returns without backing off");
+
+        assert!(
+            matches!(result, Err(ProviderError::Network(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
