@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use super::http::RetryPolicy;
 use super::{
     CloseReason, FetchOutcome, Issue, IssuePatch, IssueProvider, IssueState, NewIssue,
     ProviderError,
@@ -36,28 +37,6 @@ const NOTION_VERSION: &str = "2022-06-28";
 /// Notion API version used for databases addressed by data source. The
 /// `/v1/data_sources` endpoints do not exist before this version.
 const NOTION_VERSION_DATA_SOURCES: &str = "2025-09-03";
-
-/// How a request is retried after a rate limit or a transient server error.
-#[derive(Debug, Clone, Copy)]
-struct RetryPolicy {
-    /// Attempts after the first before the error is surfaced.
-    max_retries: u32,
-    /// Delay before the first retry, doubled on each attempt.
-    base_delay: std::time::Duration,
-    /// Ceiling on any single delay, including one the tracker asked for, so a
-    /// large `Retry-After` cannot stall a long run indefinitely.
-    max_delay: std::time::Duration,
-}
-
-impl Default for RetryPolicy {
-    fn default() -> Self {
-        Self {
-            max_retries: 5,
-            base_delay: std::time::Duration::from_millis(500),
-            max_delay: std::time::Duration::from_secs(30),
-        }
-    }
-}
 
 /// The Notion API version to use for `database`.
 ///
@@ -109,16 +88,6 @@ fn parent_of(database: &NotionDatabaseConfig) -> serde_json::Value {
         }),
         None => serde_json::json!({ "database_id": database.database_id }),
     }
-}
-
-/// The `Retry-After` delay a response asks for, when it names one.
-fn retry_after_of(response: &reqwest::Response) -> Option<std::time::Duration> {
-    response
-        .headers()
-        .get("Retry-After")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(std::time::Duration::from_secs)
 }
 
 /// A database query response: a list of pages.
@@ -264,41 +233,12 @@ impl NotionProvider {
         Self::new(config)
     }
 
-    /// Sends a request built by `build`, retrying rate limits and transient
-    /// server errors with exponential backoff.
-    ///
-    /// Notion rate limits at roughly three requests a second, which a bulk
-    /// filing run reaches immediately. Without the retry such a run would drop
-    /// TODOs on the floor instead of slowing down to the tracker's pace.
+    /// Sends `request` through the shared retry policy.
     async fn send_with_retry(
         &self,
-        build: impl Fn() -> reqwest::RequestBuilder,
+        request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ProviderError> {
-        let mut attempt = 0;
-        loop {
-            let retry_after = match build().send().await {
-                Ok(response) => {
-                    let status = response.status();
-                    let retryable = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || status.is_server_error();
-                    if !retryable || attempt >= self.retry.max_retries {
-                        return Ok(response);
-                    }
-                    retry_after_of(&response)
-                }
-                Err(error) => {
-                    if attempt >= self.retry.max_retries {
-                        return Err(ProviderError::from(error));
-                    }
-                    None
-                }
-            };
-            let delay = retry_after
-                .unwrap_or(self.retry.base_delay * 2u32.pow(attempt))
-                .min(self.retry.max_delay);
-            tokio::time::sleep(delay).await;
-            attempt += 1;
-        }
+        super::http::send_with_retry(&self.retry, request).await
     }
 
     /// Turns retries off, so a test can assert the surfaced error without
@@ -776,12 +716,12 @@ impl NotionProvider {
         });
         let version = api_version(Some(database));
         let response = self
-            .send_with_retry(|| {
+            .send_with_retry(
                 self.client
                     .post(&url)
                     .header("Notion-Version", version)
-                    .json(&query)
-            })
+                    .json(&query),
+            )
             .await?;
         let status = response.status();
         match status {
@@ -914,7 +854,7 @@ impl NotionProvider {
         let url = format!("{}/pages/{page_id}", self.base_url);
         let version = api_version(database);
         let response = self
-            .send_with_retry(|| self.client.get(&url).header("Notion-Version", version))
+            .send_with_retry(self.client.get(&url).header("Notion-Version", version))
             .await?;
         if response.status() == reqwest::StatusCode::OK {
             return response.json().await.map_err(ProviderError::from);
@@ -933,12 +873,12 @@ impl NotionProvider {
         let body = serde_json::json!({ "properties": properties });
         let version = api_version(database);
         let response = self
-            .send_with_retry(|| {
+            .send_with_retry(
                 self.client
                     .patch(&url)
                     .header("Notion-Version", version)
-                    .json(&body)
-            })
+                    .json(&body),
+            )
             .await?;
         if response.status() == reqwest::StatusCode::OK {
             return response.json().await.map_err(ProviderError::from);
@@ -960,12 +900,12 @@ impl NotionProvider {
         });
         let version = api_version(database);
         let response = self
-            .send_with_retry(|| {
+            .send_with_retry(
                 self.client
                     .post(&url)
                     .header("Notion-Version", version)
-                    .json(&payload)
-            })
+                    .json(&payload),
+            )
             .await?;
         if response.status() == reqwest::StatusCode::OK {
             return Ok(());
@@ -996,12 +936,12 @@ impl NotionProvider {
 
         let version = api_version(Some(database));
         let response = self
-            .send_with_retry(|| {
+            .send_with_retry(
                 self.client
                     .post(&url)
                     .header("Notion-Version", version)
-                    .json(&body)
-            })
+                    .json(&body),
+            )
             .await?;
         let status = response.status();
         match status {

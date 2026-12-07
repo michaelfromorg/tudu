@@ -17,6 +17,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use super::http::{RetryPolicy, send_with_retry};
 use super::{CloseReason, Issue, IssuePatch, IssueProvider, IssueState, NewIssue, ProviderError};
 use crate::config::{GitlabConfig, ProviderKind, resolve_token};
 
@@ -63,6 +64,8 @@ pub struct GitlabProvider {
     base_url: String,
     /// The configured project (numeric ID or `group/project` path), raw form.
     project: String,
+    /// How rate limits and transient server errors are retried.
+    retry: RetryPolicy,
 }
 
 impl GitlabProvider {
@@ -89,6 +92,7 @@ impl GitlabProvider {
             client,
             base_url: config.base_url().trim_end_matches('/').to_string(),
             project: config.project.clone(),
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -182,7 +186,7 @@ impl GitlabProvider {
         request: reqwest::RequestBuilder,
         expected: reqwest::StatusCode,
     ) -> Result<reqwest::Response, ProviderError> {
-        let response = request.send().await.map_err(ProviderError::from)?;
+        let response = send_with_retry(&self.retry, request).await?;
         let status = response.status();
         if status == expected {
             return Ok(response);
@@ -448,7 +452,10 @@ mod tests {
     }
 
     fn provider_at(server: &MockServer) -> GitlabProvider {
-        GitlabProvider::new(&config_at(server, "group/project")).expect("provider builds")
+        let mut provider =
+            GitlabProvider::new(&config_at(server, "group/project")).expect("provider builds");
+        provider.retry = RetryPolicy::NEVER;
+        provider
     }
 
     fn issue_response(iid: i64, state: &str) -> serde_json::Value {

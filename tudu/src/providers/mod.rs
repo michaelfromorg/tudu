@@ -15,6 +15,7 @@
 
 pub mod github;
 pub mod gitlab;
+mod http;
 pub mod jira;
 pub mod linear;
 pub mod mock;

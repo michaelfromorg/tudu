@@ -18,6 +18,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use super::http::{RetryPolicy, send_with_retry};
 use super::{
     CloseReason, FetchOutcome, Issue, IssuePatch, IssueProvider, IssueState, NewIssue,
     ProviderError,
@@ -71,6 +72,8 @@ pub struct GithubProvider {
     base_url: String,
     owner: String,
     repo: String,
+    /// How rate limits and transient server errors are retried.
+    retry: RetryPolicy,
 }
 
 impl GithubProvider {
@@ -112,6 +115,7 @@ impl GithubProvider {
             base_url: config.base_url().trim_end_matches('/').to_string(),
             owner: config.owner.clone(),
             repo: config.repo.clone(),
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -193,7 +197,7 @@ impl GithubProvider {
         request: reqwest::RequestBuilder,
         expected: reqwest::StatusCode,
     ) -> Result<reqwest::Response, ProviderError> {
-        let response = request.send().await.map_err(ProviderError::from)?;
+        let response = send_with_retry(&self.retry, request).await?;
         let status = response.status();
         if status == expected {
             return Ok(response);
@@ -301,7 +305,7 @@ impl IssueProvider for GithubProvider {
         if let Some(last_modified) = last_modified {
             request = request.header("If-Modified-Since", last_modified);
         }
-        let response = request.send().await.map_err(ProviderError::from)?;
+        let response = send_with_retry(&self.retry, request).await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(FetchOutcome::NotModified);
@@ -471,7 +475,9 @@ mod tests {
     }
 
     fn provider_at(server: &MockServer) -> GithubProvider {
-        GithubProvider::new(&config_at(server)).expect("provider builds")
+        let mut provider = GithubProvider::new(&config_at(server)).expect("provider builds");
+        provider.retry = RetryPolicy::NEVER;
+        provider
     }
 
     fn issue_response(number: u64, state: &str) -> serde_json::Value {

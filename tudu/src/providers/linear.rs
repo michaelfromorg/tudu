@@ -22,6 +22,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use super::http::{RetryPolicy, send_with_retry};
 use super::{CloseReason, Issue, IssuePatch, IssueProvider, IssueState, NewIssue, ProviderError};
 use crate::config::{LinearConfig, ProviderKind, resolve_token};
 
@@ -274,6 +275,8 @@ pub struct LinearProvider {
     client: reqwest::Client,
     base_url: String,
     team: Option<String>,
+    /// How rate limits and transient server errors are retried.
+    retry: RetryPolicy,
 }
 
 impl LinearProvider {
@@ -307,6 +310,7 @@ impl LinearProvider {
             client,
             base_url: config.base_url().trim_end_matches('/').to_string(),
             team: config.team.clone(),
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -424,7 +428,7 @@ impl LinearProvider {
             "variables": variables,
         });
         let request = self.client.post(&self.base_url).json(&body);
-        let response = request.send().await.map_err(ProviderError::from)?;
+        let response = send_with_retry(&self.retry, request).await?;
         let status = response.status();
 
         // Linear returns HTTP 400 for rate-limit errors (with a GraphQL
@@ -864,7 +868,9 @@ mod tests {
     }
 
     fn provider_at(server: &MockServer) -> LinearProvider {
-        LinearProvider::new(&config_at(server)).expect("provider builds")
+        let mut provider = LinearProvider::new(&config_at(server)).expect("provider builds");
+        provider.retry = RetryPolicy::NEVER;
+        provider
     }
 
     fn offline_provider() -> LinearProvider {

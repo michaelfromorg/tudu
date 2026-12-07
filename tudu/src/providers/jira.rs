@@ -20,6 +20,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use super::http::{RetryPolicy, send_with_retry};
 use super::{CloseReason, Issue, IssuePatch, IssueProvider, IssueState, NewIssue, ProviderError};
 use crate::config::{JiraConfig, ProviderKind, resolve_token};
 
@@ -107,6 +108,8 @@ pub struct JiraProvider {
     base_url: String,
     server: String,
     project: String,
+    /// How rate limits and transient server errors are retried.
+    retry: RetryPolicy,
 }
 
 impl JiraProvider {
@@ -149,6 +152,7 @@ impl JiraProvider {
             base_url: config.base_url().trim_end_matches('/').to_string(),
             server: config.server.trim_end_matches('/').to_string(),
             project: config.project.clone(),
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -260,7 +264,7 @@ impl JiraProvider {
         request: reqwest::RequestBuilder,
         expected: reqwest::StatusCode,
     ) -> Result<reqwest::Response, ProviderError> {
-        let response = request.send().await.map_err(ProviderError::from)?;
+        let response = send_with_retry(&self.retry, request).await?;
         let status = response.status();
         if status == expected {
             return Ok(response);
@@ -570,7 +574,9 @@ mod tests {
     }
 
     fn provider_at(server: &MockServer) -> JiraProvider {
-        JiraProvider::new(&config_at(server)).expect("provider builds")
+        let mut provider = JiraProvider::new(&config_at(server)).expect("provider builds");
+        provider.retry = RetryPolicy::NEVER;
+        provider
     }
 
     fn issue_bean(key: &str, status_category: &str) -> serde_json::Value {
