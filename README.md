@@ -516,8 +516,9 @@ tudu:validate:
 The scanner walks files in parallel with the `ignore` crate and reads each file
 once. Tracker lookups dominate a run's time, so in `mode: sync` scan remembers
 each open issue's `ETag` in `.tudu/state.json` and revalidates it with a
-conditional request next time; GitHub answers `304 Not Modified` without
-spending API rate limit. Targets from the PRD, verified by
+conditional request next time. GitHub answers `304 Not Modified` for an
+unchanged issue, which costs no rate limit when tudu has a token (with
+`auth.type: none` the 304 still counts). Targets from the PRD, verified by
 `tests/benchmarks.rs`:
 
 | Scenario | Target | Measured |

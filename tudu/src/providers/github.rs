@@ -304,8 +304,9 @@ impl IssueProvider for GithubProvider {
     }
 
     /// Sends `If-None-Match`/`If-Modified-Since` from the cached metadata.
-    /// GitHub answers `304 Not Modified` for an unchanged issue, and such
-    /// responses do not count against the API rate limit.
+    /// GitHub answers `304 Not Modified` for an unchanged issue; for an
+    /// authenticated request that response does not count against the rate
+    /// limit (anonymous 304s still do).
     async fn fetch_conditional(
         &self,
         id: &str,
