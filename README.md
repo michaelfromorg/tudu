@@ -109,7 +109,9 @@ TODO(<ref>[, attributes...]): human-friendly comment
 
 ### Attributes
 
-Attributes are comma-separated inside the parentheses.
+Attributes are comma-separated inside the parentheses, after the reference.
+An untracked TODO can start with them (`TODO(labels=perf): ...`); `tudu file`
+keeps them and puts the new ID in front.
 
 | Attribute | Form | Example |
 | --- | --- | --- |

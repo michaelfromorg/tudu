@@ -62,13 +62,23 @@ impl<'a> TodoSyntax<'a> {
         if let Some(legacy) = self.legacy {
             return Some(legacy);
         }
-        Some(split_inside(self.inside?).0)
+        let inside = self.inside?;
+        if starts_with_attribute(inside) {
+            return None;
+        }
+        Some(split_inside(inside).0)
     }
 
     /// The attribute list that follows the reference, when the TODO declares
     /// one. An empty string is returned for a trailing comma (`TODO(TASK-1, )`).
+    /// An untracked TODO may start straight with attributes
+    /// (`TODO(labels=perf): ...`), so they are kept when it is filed.
     pub fn attributes(&self) -> Option<&'a str> {
-        split_inside(self.inside?).1
+        let inside = self.inside?;
+        if starts_with_attribute(inside) {
+            return Some(inside.trim());
+        }
+        split_inside(inside).1
     }
 
     /// Whether the marker is followed by TODO syntax rather than plain prose.
@@ -154,6 +164,13 @@ impl<'a> TodoSyntax<'a> {
 }
 
 /// Splits `TODO(...)` content into its reference and its attribute list.
+/// Whether the parentheses open with a `key=value` attribute rather than a
+/// reference. No reference contains `=` except `new="title"`.
+fn starts_with_attribute(inside: &str) -> bool {
+    let first = split_inside(inside).0;
+    first.contains('=') && !first.starts_with("new")
+}
+
 fn split_inside(inside: &str) -> (&str, Option<&str>) {
     match top_level_comma(inside) {
         Some(comma) => (
