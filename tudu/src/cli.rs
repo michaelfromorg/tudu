@@ -459,12 +459,6 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
         let contents = read_file_contents(&todos, &state);
         let mut new_state = state;
         for todo in &todos {
-            // Record a content hash for every file holding a TODO so the next
-            // run can skip unchanged files (VAL-CROSS-041).
-            let file_str = todo.file_path.to_string_lossy().to_string();
-            if let Some(content) = contents.get(&todo.file_path) {
-                new_state.record_file_hash(&file_str, content);
-            }
             // Upsert a state entry for each tracked TODO with its current
             // anchor so relocation updates the stored line (VAL-CROSS-042).
             if let Some(reference) = todo.issue_ref() {
@@ -478,7 +472,7 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
                     config.sync.anchor_context_lines,
                 );
                 new_state.upsert(crate::state::TodoEntry {
-                    file: file_str,
+                    file: todo.file_path.to_string_lossy().to_string(),
                     line: todo.line_number,
                     reference: reference.to_string(),
                     anchor: crate::state::AnchorEntry::from_anchor(anchor),

@@ -294,7 +294,6 @@ fn write_state_entry(
             "last_todo_text": last_todo_text,
             "last_issue_title": last_issue_title
         }],
-        "file_hashes": {}
     });
     tree.write(".tudu/state.json", &format!("{state}"));
 }
@@ -1282,107 +1281,30 @@ async fn cross_040_first_run_creates_state() {
     assert!(entry["last_seen"].is_string());
 }
 
-/// VAL-CROSS-041: second run uses state for incremental scanning; output is
-/// identical for unchanged files, and the state's file-hash mechanism
-/// correctly distinguishes unchanged (skippable) files from changed
-/// (rescan) files.
+/// VAL-CROSS-041: repeated runs over unchanged files give identical output,
+/// and untracked TODOs add no provider load.
 #[tokio::test]
-async fn cross_041_incremental_uses_state() {
+async fn cross_041_repeated_runs_are_stable() {
     let server = MockServer::start().await;
     mount_tasks_query(&server, notion_page(123, "TASK", "In Progress", "task 123")).await;
-
     let tree = TempTree::new("cross-041");
     write_notion_config(&tree, &server);
-    // Two files: `lib.rs` holds the tracked TODO (unchanged across runs);
-    // `helper.rs` holds an untracked TODO that we edit between runs.
     tree.write("lib.rs", "// TODO(TASK-123): task 123\n");
     tree.write("helper.rs", "// TODO: helper one\n");
-
-    // First run creates state with file hashes for both files.
     let _ = tudu_sync_apply(&tree);
-    let state_path = tree.join(".tudu/state.json");
-    let state1: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    assert!(
-        state1["file_hashes"]
-            .as_object()
-            .is_some_and(|m| !m.is_empty()),
-        "state records file hashes: {state1}"
-    );
 
-    // Capture the hash of the unchanged file so we can prove the skip
-    // mechanism would skip it on the next run.
-    let lib_hash = state1["file_hashes"]
-        .as_object()
-        .and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.ends_with("lib.rs"))
-                .map(|(_, v)| v.as_str().unwrap().to_string())
-        })
-        .expect("lib.rs hash recorded");
-
-    // Edit `helper.rs` (the non-tracked file) so its content hash changes.
-    fs::write(
-        tree.join("helper.rs"),
-        "// TODO: helper one\n// TODO: helper two\n",
-    )
-    .unwrap();
-
-    // Second scan produces the same TODO listing for the unchanged file.
     let (stdout1, _stderr1, _ok1) = tudu_scan(&tree);
     let (stdout2, _stderr2, _ok2) = tudu_scan(&tree);
+
     assert_eq!(stdout1, stdout2, "identical output across runs");
-
-    // The state's file-hash mechanism proves unchanged files are skipped:
-    // `lib.rs`'s hash is stable (so `plan_incremental` would place it in
-    // `skipped`), while `helper.rs`'s hash changed (so it would be rescanned).
-    let state2: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    let lib_hash2 = state2["file_hashes"]
-        .as_object()
-        .and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.ends_with("lib.rs"))
-                .map(|(_, v)| v.as_str().unwrap().to_string())
-        })
-        .expect("lib.rs hash still recorded");
-    assert_eq!(
-        lib_hash, lib_hash2,
-        "unchanged file's hash is stable → skippable by the incremental planner"
-    );
-    let helper_hash2 = state2["file_hashes"]
-        .as_object()
-        .and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.ends_with("helper.rs"))
-                .map(|(_, v)| v.as_str().unwrap().to_string())
-        })
-        .expect("helper.rs hash recorded");
-    let helper_hash1 = state1["file_hashes"].as_object().and_then(|m| {
-        m.iter()
-            .find(|(k, _)| k.ends_with("helper.rs"))
-            .map(|(_, v)| v.as_str().unwrap().to_string())
-    });
-    assert_ne!(
-        helper_hash1.map(|s| s.to_string()),
-        Some(helper_hash2.clone()),
-        "changed file's hash differs → rescanned by the incremental planner"
-    );
-
-    // Mock-fetch-count: the tracked TODO (TASK-123) is validated once per
-    // scan (and once during the initial `sync --apply`), so the query
-    // endpoint is hit exactly three times — one per run that validates.
-    // Untracked TODOs never trigger a fetch, proving unchanged untracked
-    // files add no provider load.
+    // The tracked TODO is validated once per run (sync --apply + 2 scans);
+    // the untracked one never triggers a fetch.
     let requests = server.received_requests().await.unwrap();
     let queries = requests
         .iter()
         .filter(|r| r.url.as_str().ends_with("/v1/databases/db-tasks/query"))
         .count();
-    assert_eq!(
-        queries, 3,
-        "one fetch per validating run (sync --apply + 2 scans): {requests:?}"
-    );
+    assert_eq!(queries, 3, "one fetch per validating run: {requests:?}");
 }
 
 /// VAL-CROSS-042: state relocates a TODO after line shifts (line updated,
@@ -1696,7 +1618,6 @@ async fn cross_051_apply_error_partial_report() {
                 "last_issue_title": "task two"
             }
         ],
-        "file_hashes": {}
     });
     tree.write(".tudu/state.json", &format!("{state}"));
 

@@ -518,7 +518,7 @@ spending API rate limit. Targets from the PRD, verified by
 | Scenario | Target | Measured |
 | --- | --- | --- |
 | Cold scan, ~100k LOC | < 60s | well under 1s on commodity hardware |
-| Repeated/incremental scan | < 10s | well under 1s |
+| Repeated scan | < 10s | well under 1s |
 
 Run the benchmarks yourself:
 

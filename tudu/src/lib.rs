@@ -37,4 +37,4 @@ pub use providers::{
     JiraProvider, LinearProvider, MockProvider, NewIssue, NotionProvider, ProviderEntry,
     ProviderError, ProviderRegistry, Route, TokenCache,
 };
-pub use state::{AnchorEntry, IncrementalPlan, STATE_VERSION, StateFile, TodoEntry};
+pub use state::{AnchorEntry, STATE_VERSION, StateFile, TodoEntry};
