@@ -39,11 +39,12 @@ use std::path::PathBuf;
 
 use chrono::NaiveDate;
 
+use crate::anchor::{DEFAULT_NEARBY_RADIUS, relocate};
 use crate::config::{CloseOnTodoDelete, ClosedIssueAction, SyncConfig, SyncDirection, UpdateFrom};
 use crate::parser::syntax::find_todo;
 use crate::parser::{TodoAttributeValue, TodoItem, TodoReference};
 use crate::providers::{Issue, IssuePatch, IssueSource, NewIssue, ProviderRegistry, Route};
-use crate::state::StateFile;
+use crate::state::{StateFile, TodoEntry};
 
 /// Identifies a single TODO for the plan and writer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -170,6 +171,9 @@ pub enum WarningKind {
     ReopenedIssue,
     /// An issue→comment rewrite was blocked by `one_way` direction.
     DirectionBlocked,
+    /// A tracked ref vanished, but its anchor shows the TODO line was edited
+    /// in place (ref changed or broken) rather than removed. Needs a human.
+    TodoRewritten,
 }
 
 /// A drift record, surfaced for reporting (`tudu status`) independently of the
@@ -306,10 +310,16 @@ impl Default for Plan {
 /// and the sync engine. TODOs are processed in input order (the scanner sorts
 /// by file then line), and removed-TODO state entries are processed afterward
 /// in state order, so the plan is deterministic for identical inputs.
+///
+/// `contents` maps each file to its current text. It must cover every file
+/// holding a scanned TODO and every file named by a state entry that still
+/// exists; the reconciler uses it to relocate removed TODOs by anchor and
+/// never reads the filesystem itself.
 pub async fn reconcile(
     todos: &[TodoItem],
     registry: &ProviderRegistry,
     state: &StateFile,
+    contents: &BTreeMap<PathBuf, String>,
     policy: &SyncConfig,
     approval: Approval,
     origin: Option<&str>,
@@ -380,10 +390,64 @@ pub async fn reconcile(
         if seen_refs.iter().any(|r| r == &entry.reference) {
             continue;
         }
+        if let Some(rewritten_at) = rewritten_todo_location(entry, todos, contents, policy) {
+            let (file, line) = rewritten_at;
+            plan.actions.push(Action::Warning {
+                reference: Some(entry.reference.clone()),
+                kind: WarningKind::TodoRewritten,
+                message: format!(
+                    "{} no longer appears, but the TODO at {}:{line} sits where it was; \
+                     its reference was edited or broken, so the issue is left untouched. \
+                     Restore the reference or remove the TODO.",
+                    entry.reference,
+                    file.display()
+                ),
+            });
+            continue;
+        }
         reconcile_removed(entry, registry, policy, approval, &mut plan).await;
     }
 
     plan
+}
+
+/// Where the TODO for a vanished state entry went, when it was edited in
+/// place rather than removed.
+///
+/// The entry's anchor hashes the lines around the TODO, not the TODO line
+/// itself. If that context is found again (nearby, elsewhere in the file, or
+/// in another file after a rename) and a scanned TODO sits on the matching
+/// line, the comment survived with a different or broken reference. Closing
+/// the issue then would be wrong, so the caller warns instead. When the
+/// context matches a non-TODO line, or cannot be found unambiguously, the
+/// TODO is treated as removed.
+fn rewritten_todo_location(
+    entry: &TodoEntry,
+    todos: &[TodoItem],
+    contents: &BTreeMap<PathBuf, String>,
+    policy: &SyncConfig,
+) -> Option<(PathBuf, usize)> {
+    let anchor = entry.anchor.to_anchor()?;
+    let old_file = PathBuf::from(&entry.file);
+    let candidates: Vec<(PathBuf, String)> = contents
+        .iter()
+        .filter(|(path, _)| **path != old_file)
+        .map(|(path, content)| (path.clone(), content.clone()))
+        .collect();
+    let relocation = relocate(
+        &old_file,
+        entry.line,
+        anchor.context_hash,
+        policy.anchor_context_lines,
+        DEFAULT_NEARBY_RADIUS,
+        contents.get(&old_file).map(String::as_str),
+        &candidates,
+    );
+    let (file, line) = (relocation.file()?.to_path_buf(), relocation.line()?);
+    todos
+        .iter()
+        .any(|todo| todo.file_path == file && todo.line_number == line)
+        .then_some((file, line))
 }
 
 /// Reconciles a single tracked TODO against its fetched issue.
@@ -471,7 +535,10 @@ async fn reconcile_tracked(
 
     let todo_text = todo_human_text(todo);
     let issue_title = issue.title.as_str();
-    let last = state.find(&todo.file_path.to_string_lossy(), reference);
+    // A TODO that moved to another file keeps its history under the old path.
+    let last = state
+        .find(&todo.file_path.to_string_lossy(), reference)
+        .or_else(|| state.find_by_ref(reference));
     let last_todo_text = last.and_then(|e| e.last_todo_text.as_deref());
     let last_issue_title = last.and_then(|e| e.last_issue_title.as_deref());
 
@@ -1038,6 +1105,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("fix it"), Some("fix it")),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1056,6 +1124,7 @@ mod tests {
             &[todo],
             &registry,
             &StateFile::new(),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1076,6 +1145,7 @@ mod tests {
             &[todo],
             &registry,
             &StateFile::new(),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1102,6 +1172,7 @@ mod tests {
             std::slice::from_ref(&todo),
             &registry,
             &StateFile::new(),
+            &BTreeMap::new(),
             &off,
             Approval::NonInteractive,
             None,
@@ -1119,6 +1190,7 @@ mod tests {
             &[todo],
             &registry,
             &StateFile::new(),
+            &BTreeMap::new(),
             &on,
             Approval::NonInteractive,
             None,
@@ -1144,6 +1216,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1171,6 +1244,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1195,6 +1269,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1226,6 +1301,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1256,6 +1332,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1280,6 +1357,7 @@ mod tests {
             &[],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1289,6 +1367,186 @@ mod tests {
             plan.actions
                 .iter()
                 .any(|a| matches!(a, Action::Close { reference, .. } if reference == "TASK-1"))
+        );
+    }
+
+    /// The TODO for TASK-1 sat on line 4 of `original_lib()`.
+    fn original_lib() -> &'static str {
+        "fn a() {}\nfn b() {}\nfn c() {}\n// TODO(TASK-1): fix\nfn d() {}\nfn e() {}\nfn f() {}\n"
+    }
+
+    /// State for TASK-1 anchored where it sat in `original_lib()`.
+    fn state_for_original_lib(file: &str) -> StateFile {
+        let mut state = StateFile::new();
+        state.upsert(TodoEntry {
+            file: file.to_string(),
+            line: 4,
+            reference: "TASK-1".to_string(),
+            anchor: AnchorEntry::from_anchor(crate::anchor::Anchor::compute(original_lib(), 4, 3)),
+            etag: None,
+            last_modified: None,
+            last_seen: "2025-08-18T00:00:00Z".to_string(),
+            last_todo_text: Some("fix".to_string()),
+            last_issue_title: Some("fix".to_string()),
+        });
+        state
+    }
+
+    fn close_always() -> SyncConfig {
+        let mut p = policy();
+        p.close_on_todo_delete = CloseOnTodoDelete::Always;
+        p
+    }
+
+    fn task_1_open() -> ProviderRegistry {
+        mock_registry_with(MockProvider::with_issues(
+            "mock",
+            vec![issue("TASK-1", "fix", IssueState::Open)],
+        ))
+    }
+
+    #[tokio::test]
+    async fn todo_whose_ref_was_edited_in_place_warns_instead_of_closing() {
+        let edited = original_lib().replace("TODO(TASK-1)", "TODO(TASK-1O)");
+        let contents = BTreeMap::from([(PathBuf::from("src/lib.rs"), edited)]);
+        let todo = todo_at("src/lib.rs", 4, "// TODO(TASK-1O): fix");
+
+        let plan = reconcile(
+            &[todo],
+            &task_1_open(),
+            &state_for_original_lib("src/lib.rs"),
+            &contents,
+            &close_always(),
+            Approval::NonInteractive,
+            None,
+        )
+        .await;
+
+        let task_1_actions: Vec<&Action> = plan
+            .actions
+            .iter()
+            .filter(|a| match a {
+                Action::Warning { reference, .. } => reference.as_deref() == Some("TASK-1"),
+                Action::Close { reference, .. } => reference == "TASK-1",
+                _ => false,
+            })
+            .collect();
+        assert!(
+            matches!(
+                task_1_actions.as_slice(),
+                [Action::Warning {
+                    kind: WarningKind::TodoRewritten,
+                    ..
+                }]
+            ),
+            "{task_1_actions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn todo_whose_ref_was_dropped_in_place_warns_instead_of_closing() {
+        let edited = original_lib().replace("TODO(TASK-1): fix", "TODO: fix");
+        let contents = BTreeMap::from([(PathBuf::from("src/lib.rs"), edited)]);
+        let todo = todo_at("src/lib.rs", 4, "// TODO: fix");
+
+        let plan = reconcile(
+            &[todo],
+            &task_1_open(),
+            &state_for_original_lib("src/lib.rs"),
+            &contents,
+            &close_always(),
+            Approval::NonInteractive,
+            None,
+        )
+        .await;
+
+        assert!(
+            plan.actions.iter().any(|a| matches!(
+                a,
+                Action::Warning { kind: WarningKind::TodoRewritten, reference: Some(r), .. } if r == "TASK-1"
+            )),
+            "{:?}",
+            plan.actions
+        );
+    }
+
+    #[tokio::test]
+    async fn todo_rewritten_in_a_renamed_file_warns_instead_of_closing() {
+        let edited = original_lib().replace("TODO(TASK-1)", "TODO(TASK-1O)");
+        let contents = BTreeMap::from([(PathBuf::from("src/renamed.rs"), edited)]);
+        let todo = todo_at("src/renamed.rs", 4, "// TODO(TASK-1O): fix");
+
+        let plan = reconcile(
+            &[todo],
+            &task_1_open(),
+            &state_for_original_lib("src/lib.rs"),
+            &contents,
+            &close_always(),
+            Approval::NonInteractive,
+            None,
+        )
+        .await;
+
+        assert!(
+            plan.actions.iter().any(|a| matches!(
+                a,
+                Action::Warning {
+                    kind: WarningKind::TodoRewritten,
+                    ..
+                }
+            )),
+            "{:?}",
+            plan.actions
+        );
+    }
+
+    #[tokio::test]
+    async fn todo_line_replaced_by_code_still_closes() {
+        let edited = original_lib().replace("// TODO(TASK-1): fix", "fix();");
+        let contents = BTreeMap::from([(PathBuf::from("src/lib.rs"), edited)]);
+
+        let plan = reconcile(
+            &[],
+            &task_1_open(),
+            &state_for_original_lib("src/lib.rs"),
+            &contents,
+            &close_always(),
+            Approval::NonInteractive,
+            None,
+        )
+        .await;
+
+        assert!(
+            plan.actions
+                .iter()
+                .any(|a| matches!(a, Action::Close { reference, .. } if reference == "TASK-1")),
+            "{:?}",
+            plan.actions
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_todo_line_still_closes() {
+        let edited = original_lib().replace("// TODO(TASK-1): fix\n", "");
+        let contents = BTreeMap::from([(PathBuf::from("src/lib.rs"), edited)]);
+
+        let plan = reconcile(
+            &[],
+            &task_1_open(),
+            &state_for_original_lib("src/lib.rs"),
+            &contents,
+            &close_always(),
+            Approval::NonInteractive,
+            None,
+        )
+        .await;
+
+        assert!(
+            plan.actions
+                .iter()
+                .any(|a| matches!(a, Action::Close { reference, .. } if reference == "TASK-1")),
+            "{:?}",
+            plan.actions
         );
     }
 
@@ -1304,6 +1562,7 @@ mod tests {
             &[],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1333,6 +1592,7 @@ mod tests {
             &[],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1361,6 +1621,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1387,6 +1648,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1418,6 +1680,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1440,6 +1703,7 @@ mod tests {
             &[todo2],
             &reg2,
             &state_with("TASK-2", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p2,
             Approval::NonInteractive,
             None,
@@ -1468,6 +1732,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1491,6 +1756,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-2", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1535,6 +1801,7 @@ mod tests {
             &[bidir_todo, plain_todo],
             &registry,
             &state,
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1577,6 +1844,7 @@ mod tests {
             &[one_way_todo, plain_todo],
             &registry,
             &state,
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1599,6 +1867,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1618,6 +1887,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1640,6 +1910,7 @@ mod tests {
             &[],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1664,6 +1935,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1698,6 +1970,7 @@ mod tests {
             &[todo],
             &registry,
             &StateFile::new(),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1720,6 +1993,7 @@ mod tests {
             &[todo],
             &registry,
             &StateFile::new(),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1750,6 +2024,7 @@ mod tests {
             std::slice::from_ref(&todo),
             &registry,
             &state,
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1759,6 +2034,7 @@ mod tests {
             std::slice::from_ref(&todo),
             &registry,
             &state,
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1780,6 +2056,7 @@ mod tests {
             &[todo],
             &registry,
             &StateFile::new(),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1810,6 +2087,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1838,6 +2116,7 @@ mod tests {
             &[],
             &registry,
             &state_with("TASK-1", Some("fix"), Some("fix")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1873,6 +2152,7 @@ mod tests {
             &[todo],
             &registry,
             &StateFile::new(),
+            &BTreeMap::new(),
             &policy(),
             Approval::NonInteractive,
             None,
@@ -1917,6 +2197,7 @@ mod tests {
             &[todo],
             &registry,
             &StateFile::new(),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,
@@ -1956,6 +2237,7 @@ mod tests {
             &[todo],
             &registry,
             &state_with("TASK-1", Some("old"), Some("old")),
+            &BTreeMap::new(),
             &p,
             Approval::NonInteractive,
             None,

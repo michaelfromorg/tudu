@@ -142,6 +142,25 @@ impl StateFile {
         Some(self.todos.remove(position))
     }
 
+    /// Drops entries left behind by TODOs that moved to another file.
+    ///
+    /// `live` lists the `(file, ref)` pairs present in the current scan. An
+    /// entry whose ref is live somewhere, but not in its own file, is stale:
+    /// the TODO moved and a fresh entry tracks it at its new path. Entries
+    /// whose ref is not live at all are kept; they describe removed TODOs the
+    /// reconciler still has to handle.
+    pub fn prune_moved(&mut self, live: &[(String, String)]) {
+        self.todos.retain(|entry| {
+            let ref_is_live = live
+                .iter()
+                .any(|(_, reference)| *reference == entry.reference);
+            !ref_is_live
+                || live
+                    .iter()
+                    .any(|(file, reference)| *file == entry.file && *reference == entry.reference)
+        });
+    }
+
     /// Records the current content hash for `file`, used for incremental
     /// scanning on the next run.
     pub fn record_file_hash(&mut self, file: &str, content: &str) {
@@ -731,6 +750,45 @@ mod tests {
         assert_eq!(state.todos.len(), 1);
         assert_eq!(state.todos[0].line, 9);
         assert_eq!(state.todos[0].last_seen, "t2");
+    }
+
+    #[test]
+    fn prune_moved_drops_entry_for_a_ref_now_in_another_file() {
+        let mut state = StateFile::new();
+        state.upsert(entry("old.rs", "TASK-1"));
+        state.upsert(entry("new.rs", "TASK-1"));
+
+        state.prune_moved(&[("new.rs".to_string(), "TASK-1".to_string())]);
+
+        let files: Vec<&str> = state.todos.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(files, vec!["new.rs"]);
+    }
+
+    #[test]
+    fn prune_moved_keeps_entries_for_removed_refs() {
+        let mut state = StateFile::new();
+        state.upsert(entry("lib.rs", "TASK-2"));
+
+        state.prune_moved(&[("lib.rs".to_string(), "TASK-1".to_string())]);
+
+        assert_eq!(state.todos.len(), 1);
+    }
+
+    fn entry(file: &str, reference: &str) -> TodoEntry {
+        TodoEntry {
+            file: file.to_string(),
+            line: 1,
+            reference: reference.to_string(),
+            anchor: AnchorEntry {
+                context_hash: "0".to_string(),
+                window: [0, 0],
+            },
+            etag: None,
+            last_modified: None,
+            last_seen: "2026-01-01T00:00:00Z".to_string(),
+            last_todo_text: None,
+            last_issue_title: None,
+        }
     }
 
     #[test]

@@ -324,7 +324,7 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
     // `.tudu/state.json` is written, which is tudu's own state, not a source
     // file (VAL-CROSS-070).
     if matches!(config.mode, crate::config::Mode::Sync) {
-        let contents = read_file_contents(&todos);
+        let contents = read_file_contents(&todos, &state);
         let mut new_state = state;
         for todo in &todos {
             // Record a content hash for every file holding a TODO so the next
@@ -364,6 +364,7 @@ async fn run_scan(args: &ScanArgs) -> anyhow::Result<()> {
                 });
             }
         }
+        new_state.prune_moved(&crate::sync::live_refs(&todos));
         // Best-effort: a state write failure must not mask scan findings.
         if let Err(error) = new_state.save(&state_path) {
             tracing::warn!(
@@ -411,7 +412,7 @@ async fn run_sync_command(args: &SyncArgs) -> anyhow::Result<()> {
         .context("failed to load state")?
         .unwrap_or_default();
 
-    let contents = read_file_contents(&todos);
+    let contents = read_file_contents(&todos, &state);
 
     let apply = args.apply && !args.dry_run;
     let approval = crate::reconciler::Approval::NonInteractive;
@@ -539,7 +540,7 @@ async fn run_file_command(args: &FileArgs) -> anyhow::Result<()> {
         .context("failed to load state")?
         .unwrap_or_default();
 
-    let contents = read_file_contents(&todos);
+    let contents = read_file_contents(&todos, &state);
 
     let stdin = tokio::io::stdin();
     let mut stdin_buf = tokio::io::BufReader::new(stdin);
@@ -625,10 +626,12 @@ async fn run_status_command(args: &StatusArgs) -> anyhow::Result<()> {
         .context("failed to load state")?
         .unwrap_or_default();
 
+    let contents = read_file_contents(&todos, &state);
     let input = crate::status::StatusInput {
         todos: &todos,
         registry: &registry,
         state: &state,
+        contents: &contents,
         policy: &config.sync,
         since,
     };
@@ -697,16 +700,24 @@ fn validate_db_name(config: &Config, db: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the current content of every file that holds a TODO.
-fn read_file_contents(todos: &[TodoItem]) -> std::collections::BTreeMap<PathBuf, String> {
+/// Reads the current content of every file that holds a TODO, plus every
+/// still-existing file a state entry points at (so removed TODOs can be
+/// relocated by anchor).
+fn read_file_contents(
+    todos: &[TodoItem],
+    state: &crate::state::StateFile,
+) -> std::collections::BTreeMap<PathBuf, String> {
+    let paths = todos
+        .iter()
+        .map(|todo| todo.file_path.clone())
+        .chain(state.todos.iter().map(|entry| PathBuf::from(&entry.file)));
     let mut map = std::collections::BTreeMap::new();
-    for todo in todos {
-        let path = &todo.file_path;
-        if map.contains_key(path) {
+    for path in paths {
+        if map.contains_key(&path) {
             continue;
         }
-        if let Ok(content) = std::fs::read_to_string(path) {
-            map.insert(path.clone(), content);
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            map.insert(path, content);
         }
     }
     map

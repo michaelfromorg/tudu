@@ -14,7 +14,9 @@ code, updating tracker state, and producing safe, reviewable patches.
 - **50+ languages.** The language registry covers `//`, `#`, `--`, `;`, `%`,
   `(* *)`, `{- -}`, `""" """`, `<!-- -->`, `=begin/=end`, and more.
 - **Stable anchors.** Each TODO is anchored by an xxhash of its surrounding
-  context, so it survives line shifts and renames across runs.
+  context. When a tracked reference disappears, the anchor tells a removed
+  TODO (which may close the issue) from one whose reference was edited or
+  broken in place (which only warns), even across file renames.
 - **No surprises.** Legacy `TODO TASK-123:` and plain `TODO:` comments are
   recognized but never rewritten unless you ask.
 

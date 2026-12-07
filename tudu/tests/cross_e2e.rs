@@ -2257,3 +2257,39 @@ async fn cross_074_ignore_rules_honored_across_commands() {
         "no fetches for ignored TODOs: {requests:?}"
     );
 }
+
+/// A tracked TODO whose ref is mistyped in place is not mistaken for a removed
+/// TODO: with close_on_delete=always the issue stays open and sync warns.
+#[tokio::test]
+async fn ref_edited_in_place_does_not_close_the_old_issue() {
+    let server = MockServer::start().await;
+    mount_tasks_query(&server, notion_page(60, "TASK", "In Progress", "open work")).await;
+    mount_tasks_patch(
+        &server,
+        "page-TASK-60",
+        notion_page(60, "TASK", "Done", "open work"),
+    )
+    .await;
+    let tree = TempTree::new("ref-edited-in-place");
+    write_notion_config(&tree, &server);
+    let original = "fn a() {}\nfn b() {}\nfn c() {}\n// TODO(TASK-60): open work\nfn d() {}\nfn e() {}\nfn f() {}\n";
+    tree.write("lib.rs", original);
+    let (_stdout, stderr, ok) = tudu_sync_apply(&tree);
+    assert!(ok, "first sync records state: {stderr}");
+    tree.write(
+        "lib.rs",
+        &original.replace("TODO(TASK-60)", "TODO(TASK-6O)"),
+    );
+
+    let (stdout, _stderr, _ok) = run(
+        &tree,
+        &["sync", "--apply", "--close-on-todo-delete", "always"],
+        Some(&tree),
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests.iter().any(|r| r.method == "PATCH"),
+        "TASK-60 must not be closed: {requests:?}\nstdout: {stdout}"
+    );
+}

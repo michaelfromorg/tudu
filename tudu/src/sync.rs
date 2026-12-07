@@ -45,7 +45,9 @@ pub struct SyncInput<'a> {
     pub state: &'a StateFile,
     /// The sync policy.
     pub policy: &'a SyncConfig,
-    /// `file path -> current content` for every file the writer may edit.
+    /// `file path -> current content` for every file holding a scanned TODO
+    /// and every still-existing file named in `state`. The writer edits from
+    /// it and the reconciler relocates removed TODOs with it.
     pub contents: &'a BTreeMap<PathBuf, String>,
     /// Approval for `close_on_delete=ask` decisions.
     pub approval: Approval,
@@ -82,6 +84,7 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
         input.todos,
         input.registry,
         input.state,
+        input.contents,
         input.policy,
         input.approval,
         input.origin,
@@ -242,6 +245,10 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
         .unwrap_or_default()
     };
 
+    if input.apply {
+        new_state.prune_moved(&live_refs(input.todos));
+    }
+
     // Record a content hash for every file holding a TODO so the next run can
     // skip unchanged files during incremental scanning (VAL-CROSS-041).
     for (file, content) in input.contents {
@@ -257,6 +264,20 @@ pub async fn run_sync(input: &SyncInput<'_>) -> SyncResult {
         updated,
         errors,
     }
+}
+
+/// The `(file, ref)` pair of every tracked TODO in the scan.
+pub(crate) fn live_refs(todos: &[TodoItem]) -> Vec<(String, String)> {
+    todos
+        .iter()
+        .filter_map(|todo| {
+            let reference = todo.issue_ref()?;
+            Some((
+                todo.file_path.to_string_lossy().to_string(),
+                reference.to_string(),
+            ))
+        })
+        .collect()
 }
 
 /// Finds the scanned TODO carrying `reference`.
