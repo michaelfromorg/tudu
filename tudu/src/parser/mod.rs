@@ -93,6 +93,53 @@ fn problems_of(syntax: &TodoSyntax<'_>, attributes: Option<&ParsedAttributes>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn leading_attributes_leave_the_todo_untracked() {
+        let todo = parse_todo(
+            Path::new("a.rs"),
+            1,
+            "// TODO(labels=perf,cleanup): speed up",
+        );
+
+        assert_eq!(todo.reference, Some(TodoReference::Untracked));
+    }
+
+    #[test]
+    fn leading_attributes_are_kept() {
+        let todo = parse_todo(
+            Path::new("a.rs"),
+            1,
+            "// TODO(labels=perf,cleanup, due=2026-01-02): speed up",
+        );
+
+        assert_eq!(
+            todo.attributes,
+            Some(HashMap::from([
+                (
+                    "labels".to_string(),
+                    TodoAttributeValue::List(vec!["perf".to_string(), "cleanup".to_string()])
+                ),
+                (
+                    "due".to_string(),
+                    TodoAttributeValue::Text("2026-01-02".to_string())
+                ),
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_new_title_with_an_equals_sign_is_still_a_reference() {
+        let todo = parse_todo(Path::new("a.rs"), 1, "// TODO(new=\"a=b\"): x");
+
+        assert_eq!(
+            todo.reference,
+            Some(TodoReference::New {
+                title: Some("a=b".to_string())
+            })
+        );
+    }
 
     #[test]
     fn builds_a_todo_item_from_a_line() {
