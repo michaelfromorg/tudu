@@ -11,7 +11,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
 serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", features = ["json", "query"] }
 async-trait = "0.1"
 dotenvy = "0.15"
 thiserror = "2.0"

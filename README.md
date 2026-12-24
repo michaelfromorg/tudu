@@ -53,7 +53,9 @@ cargo install --path .
 ```
 
 `tudu` is a single self-contained binary (TLS via rustls, so no system OpenSSL
-is needed). Put it on your `PATH` and you're done.
+is needed). It trusts the system's certificate store, so a minimal container
+needs a CA bundle such as `ca-certificates`. Put it on your `PATH` and you're
+done.
 
 Run from the checkout without installing:
 
