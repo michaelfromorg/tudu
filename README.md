@@ -554,7 +554,7 @@ cargo test --test benchmarks -- --nocapture
 ## Testing
 
 ```sh
-cargo test          # full suite (unit, integration, property, snapshot)
+cargo test          # full suite (unit, integration, snapshot)
 cargo clippy --all-targets -- -D warnings
 cargo fmt -- --check
 ```
@@ -564,7 +564,6 @@ The suite is fully deterministic and environment-independent:
 - Provider tests use `wiremock` HTTP mocks matching real API shapes; no real
   tokens or network calls are required.
 - CLI tests use `assert_cmd` and `insta` snapshots.
-- Parser edge cases are fuzzed with `proptest`.
 - No test reads or writes outside its temp directory.
 
 ---
